@@ -779,3 +779,124 @@ fn a_spent_reopen_chain_reports_the_hop_ledger() {
     assert_eq!(hops[0]["stage"], "session/open");
     assert_eq!(hops[0]["code"], "agent_session_not_found");
 }
+
+#[test]
+fn invalid_ndjson_returns_parse_error_and_keeps_serving() {
+    let mut rig = rig("invalid-ndjson");
+    // Blank and whitespace-only NDJSON lines are silently ignored.
+    writeln!(rig.stdin).unwrap();
+    writeln!(rig.stdin, "   \t  ").unwrap();
+    // Malformed JSON (trailing comma) must yield a -32700 JSON-RPC error
+    // without echoing raw input.
+    writeln!(
+        rig.stdin,
+        r#"{{"jsonrpc":"2.0","id":1,"method":"session/open","params":{{"binding":"worker","note":"do-not-echo"}},}}"#
+    )
+    .unwrap();
+    rig.stdin.flush().unwrap();
+
+    let err_reply = rig.recv(15);
+    assert_eq!(err_reply["jsonrpc"], "2.0");
+    assert!(err_reply["id"].is_null());
+    assert_eq!(err_reply["error"]["code"], -32700);
+    assert_eq!(err_reply["error"]["message"], "Invalid JSON request.");
+    assert_eq!(err_reply["error"]["data"]["stage"], "parse");
+    assert!(!err_reply.to_string().contains("do-not-echo"));
+
+    // Subsequent valid requests continue to be served normally.
+    rig.send(&json!({
+        "jsonrpc": "2.0", "id": 2,
+        "method": "session/open",
+        "params": { "binding": "worker" }
+    }));
+    let ok_reply = rig.recv(15);
+    assert_eq!(ok_reply["id"], 2);
+    assert_eq!(ok_reply["result"]["sessionId"], "sess-ok-backup");
+}
+
+#[test]
+fn malformed_downstream_line_does_not_corrupt_protocol_stdout() {
+    let noisy_stub = r#"#!/bin/sh
+printf 'not json downstream-noise-marker\n'
+printf '   \n'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -nE 's/.*"id":("[^"]*"|[0-9]+),"method".*/\1/p')
+  case "$line" in
+    *'"method":"session/open"'*)
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"sessionId":"sess-ok-backup"}}\n' "$id" ;;
+  esac
+done
+"#;
+    let dir = std::env::temp_dir().join(format!("va-relay-noisy-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("registry.json"), REGISTRY).unwrap();
+    let stub = dir.join("noisy-a4aa.sh");
+    std::fs::write(&stub, noisy_stub).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    for program in ["fail-primary", "ok-backup"] {
+        let path = bin.join(program);
+        std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_va"))
+        .args(["serve", "--data-root"])
+        .arg(&home)
+        .arg("--adapter-bin")
+        .arg(&stub)
+        .env_remove("VA_CUSTODY_TREE")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(
+            stdin,
+            "{}",
+            json!({
+                "jsonrpc": "2.0", "id": 1,
+                "method": "session/open",
+                "params": { "binding": "worker" }
+            })
+        )
+        .unwrap();
+        stdin.flush().unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "expected only valid JSON-RPC frame: {stdout:?}"
+    );
+    let reply: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(reply["id"], 1);
+    assert_eq!(reply["result"]["sessionId"], "sess-ok-backup");
+    assert!(
+        stderr.contains("dropped non-JSON downstream line"),
+        "{stderr:?}"
+    );
+    assert!(!stderr.contains("downstream-noise-marker"), "{stderr:?}");
+}

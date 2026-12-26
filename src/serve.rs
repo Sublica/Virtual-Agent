@@ -892,6 +892,38 @@ fn write_downstream(child_in: &Mutex<Option<ChildStdin>>, line: &Value) -> bool 
     }
 }
 
+/// Produce a bounded, payload-free description of a JSON parse failure
+/// so diagnostics never leak raw input or secrets.
+fn json_parse_error_detail(err: &serde_json::Error) -> String {
+    let category = match err.classify() {
+        serde_json::error::Category::Syntax => "syntax error",
+        serde_json::error::Category::Data => "invalid data",
+        serde_json::error::Category::Eof => "unexpected end of input",
+        serde_json::error::Category::Io => "io error",
+    };
+    let column = err.column();
+    if column > 0 {
+        format!("{category} at column {column}")
+    } else {
+        category.to_string()
+    }
+}
+
+fn parse_error_reply(err: &serde_json::Error) -> Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": Value::Null,
+        "error": {
+            "code": -32700,
+            "message": "Invalid JSON request.",
+            "data": {
+                "stage": "parse",
+                "detail": json_parse_error_detail(err),
+            },
+        },
+    })
+}
+
 /// Spawn `a4aa serve` and run the relay until host stdin closes — EOF
 /// drops the child's stdin, which closes its sessions exactly as a
 /// direct sidecar teardown would.
@@ -961,10 +993,19 @@ pub fn run_with_runtime(store: &Store, runtime: Runtime) -> Result<()> {
             // session's events are flowing through here.
             for line in BufReader::new(child_out).lines() {
                 let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
                 let mut v: Value = match serde_json::from_str(&line) {
                     Ok(v) => v,
-                    Err(_) => {
-                        let _ = writeln!(stdout.lock(), "{line}");
+                    Err(e) => {
+                        let mut err = std::io::stderr().lock();
+                        let _ = writeln!(
+                            err,
+                            "va serve: dropped non-JSON downstream line ({} bytes: {})",
+                            line.len(),
+                            json_parse_error_detail(&e)
+                        );
                         continue;
                     }
                 };
@@ -1462,9 +1503,19 @@ pub fn run_with_runtime(store: &Store, runtime: Runtime) -> Result<()> {
     let stdin = std::io::stdin();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
         let mut v: Value = match serde_json::from_str(&line) {
             Ok(v) => v,
-            Err(_) => continue,
+            Err(e) => {
+                let reply = parse_error_reply(&e);
+                let stdout = std::io::stdout();
+                let mut out = stdout.lock();
+                let _ = writeln!(out, "{reply}");
+                let _ = out.flush();
+                continue;
+            }
         };
         let is_open = v.get("method").and_then(Value::as_str) == Some("session/open");
         if is_open {
@@ -1978,8 +2029,7 @@ mod tests {
             let a4aa::LaneSpec::Rpc(rpc) = &mut entry.spec.lane else {
                 panic!("codex drives the rpc lane");
             };
-            rpc.mcp_config.as_mut().unwrap().tools_approval_servers =
-                vec!["project-automation".into()];
+            rpc.mcp_config.as_mut().unwrap().tools_approval_servers = vec!["example-mcp".into()];
         }
         s.save(&doc, "set").unwrap();
 
@@ -1997,14 +2047,14 @@ mod tests {
 
         let params = serde_json::json!({
             "profile": "p", "patch": {"mcpServers": [{
-                "name": "project-automation", "command": CAT, "args": [], "env": []
+                "name": "example-mcp", "command": CAT, "args": [], "env": []
             }]}
         });
         let chain = open_chain(&s, params.as_object().unwrap()).unwrap();
         assert_eq!(chain[0].params["spec"]["lane"], "rpc");
         assert_eq!(
             chain[0].params["spec"]["mcpConfig"]["toolsApprovalServers"],
-            serde_json::json!(["project-automation"])
+            serde_json::json!(["example-mcp"])
         );
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -2342,5 +2392,29 @@ mod tests {
         assert_eq!(cooled.len(), 1);
         assert_eq!(cooled[0].custody.profile, "backup-p");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_error_reply_is_jsonrpc_32700_and_never_leaks_payload() {
+        let marker = test_secret("parse-err-marker");
+        let raw = format!(r#"{{"jsonrpc":"2.0","id":1,"secret":"{marker}",}}"#);
+        let err = serde_json::from_str::<Value>(&raw).unwrap_err();
+        let reply = parse_error_reply(&err);
+        assert_eq!(reply["jsonrpc"], "2.0");
+        assert!(reply["id"].is_null());
+        assert_eq!(reply["error"]["code"], -32700);
+        assert_eq!(reply["error"]["message"], "Invalid JSON request.");
+        assert_eq!(reply["error"]["data"]["stage"], "parse");
+        let detail = reply["error"]["data"]["detail"].as_str().unwrap();
+        assert!(detail.contains("syntax error"), "{detail}");
+        assert!(!reply.to_string().contains(&marker), "{reply}");
+
+        let eof = serde_json::from_str::<Value>(r#"{"jsonrpc":"2.0""#).unwrap_err();
+        let eof_reply = parse_error_reply(&eof);
+        assert_eq!(eof_reply["error"]["code"], -32700);
+        assert!(eof_reply["error"]["data"]["detail"]
+            .as_str()
+            .unwrap()
+            .contains("unexpected end of input"));
     }
 }
