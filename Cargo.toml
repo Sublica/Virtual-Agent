@@ -19,6 +19,8 @@ name = "va"
 path = "src/bin/va.rs"
 
 [dependencies]
+fs2 = "0.4.3"
+tempfile = "3"
 a4aa = "0.6.0"
 awp = { package = "agents-with-profiles", version = "0.3.0", default-features = false, features = ["dialects", "presets"] }
 serde = { version = "1", features = ["derive"] }
@@ -29,3 +31,13 @@ windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_ToolHelp",
 ] }
+
+[lints.rust]
+unsafe_code = "deny"
+unused_must_use = "deny"
+
+[lints.clippy]
+panic_in_result_fn = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"

@@ -37,7 +37,99 @@ pub struct Store {
     root: PathBuf,
 }
 
+fn io_error(error: std::io::Error) -> Error {
+    Error(format!("registry I/O failure: {}", error.kind()))
+}
+
+fn read_optional(path: &Path) -> Result<Option<Vec<u8>>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_error(e)),
+    }
+}
+
+fn stage(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let mut staged = tempfile::NamedTempFile::new_in(
+        path.parent()
+            .ok_or_else(|| Error::msg("invalid registry path"))?,
+    )
+    .map_err(io_error)?;
+    staged.write_all(bytes).map_err(io_error)?;
+    staged.as_file().sync_all().map_err(io_error)?;
+    Ok(staged)
+}
+
+fn publish(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    file.persist(path).map_err(|e| io_error(e.error))?;
+    #[cfg(unix)]
+    std::fs::File::open(
+        path.parent()
+            .ok_or_else(|| Error::msg("invalid registry path"))?,
+    )
+    .and_then(|f| f.sync_all())
+    .map_err(io_error)?;
+    Ok(())
+}
+
 impl Store {
+    fn lock(&self) -> Result<std::fs::File> {
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(self.root.join(".store.lock"))
+            .map_err(io_error)?;
+        fs2::FileExt::lock_exclusive(&file).map_err(io_error)?;
+        Ok(file)
+    }
+
+    /// Serialize a complete read-modify-write. The callback must not reenter this store.
+    pub fn mutate<T>(
+        &self,
+        op: &str,
+        update: impl FnOnce(&mut RegistryDocument) -> Result<T>,
+    ) -> Result<T> {
+        let _guard = self.lock()?;
+        let (mut doc, _) = self.load_locked()?;
+        let result = update(&mut doc)?;
+        self.save_locked(&doc, op)?;
+        Ok(result)
+    }
+
+    pub fn verified_bytes(&self) -> Result<Vec<u8>> {
+        let _guard = self.lock()?;
+        self.read_verified().map(|(_, _, bytes)| bytes)
+    }
+
+    pub fn publish_edit(&self, before: &[u8], after: &[u8]) -> Result<()> {
+        let doc: RegistryDocument = serde_json::from_slice(after)
+            .map_err(|e| Error(format!("edited document corrupt: {e}")))?;
+        Registry::from_document(doc)
+            .map_err(|e| Error(format!("invalid registry document: {e}")))?;
+        let _guard = self.lock()?;
+        let (_, _, current) = self.read_verified()?;
+        if current != before {
+            return Err(Error::msg("registry changed concurrently; edit refused"));
+        }
+        if current != after {
+            self.snapshot_locked(&current, "edit")?;
+            self.write_seal(after, "edit")?;
+        }
+        Ok(())
+    }
+
+    pub fn load_with_baseline(&self) -> Result<(RegistryDocument, Option<Vec<u8>>)> {
+        let _guard = self.lock()?;
+        let (doc, _) = self.load_locked()?;
+        Ok((doc, read_optional(&self.baseline_path())?))
+    }
+
     /// `$VIRTUAL_AGENT_HOME`, else `~/.virtual-agent`. Panics if neither
     /// resolves safely. Use `try_default_root` for a recoverable error.
     pub fn default_root() -> PathBuf {
@@ -68,9 +160,21 @@ impl Store {
         if store.root.as_os_str().is_empty() {
             return Err(Error::msg("empty data root"));
         }
-        std::fs::create_dir_all(&store.root).map_err(|e| Error::msg(e.to_string()))?;
-        if !store.registry_path().exists() {
-            store.save(&RegistryDocument::default(), "init")?;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&store.root).map_err(io_error)?;
+        let _guard = store.lock()?;
+        if !store.registry_path().try_exists().map_err(io_error)? {
+            if store.seal_meta_path().try_exists().map_err(io_error)? {
+                store.read_verified()?;
+            } else {
+                store.save_locked(&RegistryDocument::default(), "init")?;
+            }
         }
         Ok(store)
     }
@@ -119,9 +223,14 @@ impl Store {
     /// Keep the custody pin with the document, even if another writer
     /// replaces the registry before the caller materializes its candidates.
     fn load_snapshot(&self) -> Result<(RegistryDocument, String)> {
-        let (mut doc, mut hash) = self.read_verified()?;
+        let _guard = self.lock()?;
+        self.load_locked()
+    }
+
+    fn load_locked(&self) -> Result<(RegistryDocument, String)> {
+        let (mut doc, mut hash, _) = self.read_verified()?;
         if Self::prune_retired(&mut doc) {
-            hash = match self.save_with_hash(&doc, "retire") {
+            hash = match self.save_locked(&doc, "retire") {
                 Ok(hash) => hash,
                 Err(e) => {
                     eprintln!("va: retired-profile prune could not persist: {e}");
@@ -169,20 +278,22 @@ impl Store {
     /// recoverable. The written bytes are sealed so a later side-channel
     /// edit stands out at `load`.
     pub fn save(&self, doc: &RegistryDocument, op: &str) -> Result<()> {
-        self.save_with_hash(doc, op).map(|_| ())
+        let _guard = self.lock()?;
+        self.save_locked(doc, op).map(|_| ())
     }
 
-    fn save_with_hash(&self, doc: &RegistryDocument, op: &str) -> Result<String> {
+    fn save_locked(&self, doc: &RegistryDocument, op: &str) -> Result<String> {
         Registry::from_document(doc.clone())
             .map_err(|e| Error::msg(format!("invalid registry document: {e}")))?;
         let text = serde_json::to_string_pretty(doc).map_err(|e| Error::msg(e.to_string()))?;
-        let path = self.registry_path();
-        if path.exists() && std::fs::read(&path).ok().as_deref() != Some(text.as_bytes()) {
-            let _ = self.snapshot(op)?;
+        if self.registry_path().try_exists().map_err(io_error)?
+            || self.seal_meta_path().try_exists().map_err(io_error)?
+        {
+            let (_, _, current) = self.read_verified()?;
+            if current != text.as_bytes() {
+                self.snapshot_locked(&current, op)?;
+            }
         }
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, &text).map_err(|e| Error::msg(e.to_string()))?;
-        std::fs::rename(&tmp, &path).map_err(|e| Error::msg(e.to_string()))?;
         self.write_seal(text.as_bytes(), op)
     }
 
@@ -208,25 +319,12 @@ impl Store {
     /// check` audits against — seals alongside it: a hand-edited baseline
     /// would otherwise legitimize a drifted registry at check time.
     fn write_seal(&self, bytes: &[u8], op: &str) -> Result<String> {
-        std::fs::write(self.sealed_copy_path(), bytes).map_err(|e| Error::msg(e.to_string()))?;
         let ts_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or_default();
-        let baseline_path = self.baseline_path();
-        let baseline_hash = match std::fs::read(&baseline_path) {
-            Ok(baseline_bytes) => {
-                std::fs::write(self.sealed_baseline_path(), &baseline_bytes)
-                    .map_err(|e| Error::msg(e.to_string()))?;
-                serde_json::Value::String(fnv1a_hex(&baseline_bytes))
-            }
-            Err(_) => {
-                // No baseline at seal time: a file that appears later is a
-                // side-channel write, so the absence is blessed too.
-                let _ = std::fs::remove_file(self.sealed_baseline_path());
-                serde_json::Value::Null
-            }
-        };
+            .map_err(|_| Error::msg("invalid clock"))?
+            .as_millis();
+        let baseline = read_optional(&self.baseline_path())?;
+        let baseline_hash = baseline.as_deref().map(fnv1a_hex);
         let hash = fnv1a_hex(bytes);
         let meta = serde_json::json!({
             "hash": hash,
@@ -235,8 +333,25 @@ impl Store {
             "op": op,
             "actor": actor_tag(),
         });
-        std::fs::write(self.seal_meta_path(), meta.to_string())
-            .map_err(|e| Error::msg(e.to_string()))?;
+        let live = stage(&self.registry_path(), bytes)?;
+        let sealed = stage(&self.sealed_copy_path(), bytes)?;
+        let baseline_copy = baseline
+            .as_deref()
+            .map(|b| stage(&self.sealed_baseline_path(), b))
+            .transpose()?;
+        let marker = stage(&self.seal_meta_path(), meta.to_string().as_bytes())?;
+        // Before marker publication the old sealed copy remains authoritative.
+        // After publication a verified live file repairs an interrupted copy.
+        publish(live, &self.registry_path())?;
+        publish(marker, &self.seal_meta_path())?;
+        publish(sealed, &self.sealed_copy_path())?;
+        if let Some(file) = baseline_copy {
+            publish(file, &self.sealed_baseline_path())?;
+        } else if let Err(err) = std::fs::remove_file(self.sealed_baseline_path()) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(io_error(err));
+            }
+        }
         Ok(hash)
     }
 
@@ -245,6 +360,7 @@ impl Store {
     /// reached disk outside `save` (hand edits, restores). The document
     /// must still validate; an invalid file is refused.
     pub fn seal(&self, op: &str) -> Result<()> {
+        let _guard = self.lock()?;
         let text =
             std::fs::read_to_string(self.registry_path()).map_err(|e| Error::msg(e.to_string()))?;
         let doc: RegistryDocument = serde_json::from_str(&text)
@@ -259,7 +375,7 @@ impl Store {
     /// bytes restored — a side-channel edit never becomes effective. A
     /// missing seal means the install predates sealing; the file loads
     /// and the next sanctioned write seals it.
-    fn read_verified(&self) -> Result<(RegistryDocument, String)> {
+    fn read_verified(&self) -> Result<(RegistryDocument, String, Vec<u8>)> {
         let meta = match std::fs::read_to_string(self.seal_meta_path()) {
             Ok(text) => {
                 let meta: serde_json::Value = serde_json::from_str(&text)
@@ -271,44 +387,40 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(Error::msg(e.to_string())),
         };
-        let live = std::fs::read(self.registry_path()).map_err(|e| Error::msg(e.to_string()))?;
-        let hash = fnv1a_hex(&live);
+        let mut live = read_optional(&self.registry_path())?;
         if let Some(meta) = meta {
-            let sealed_hash = meta["hash"]
+            let expected = meta["hash"]
                 .as_str()
                 .ok_or_else(|| Error::msg("registry seal corrupt: missing hash"))?;
-            if hash != sealed_hash {
-                return self.rollback_registry(&live, sealed_hash);
+            let copy = read_optional(&self.sealed_copy_path())?;
+            if live.as_deref().map(fnv1a_hex).as_deref() != Some(expected) {
+                let sealed = copy
+                    .filter(|bytes| fnv1a_hex(bytes) == expected)
+                    .ok_or_else(|| Error::msg("sealed registry missing or corrupt"))?;
+                let doc: RegistryDocument = serde_json::from_slice(&sealed)
+                    .map_err(|_| Error::msg("sealed registry corrupt"))?;
+                Registry::from_document(doc).map_err(|_| Error::msg("sealed registry invalid"))?;
+                if let Some(evidence) = live {
+                    self.snapshot_locked(&evidence, "integrity-violation")?;
+                }
+                publish(
+                    stage(&self.registry_path(), &sealed)?,
+                    &self.registry_path(),
+                )?;
+                live = Some(sealed);
+            } else if let Some(bytes) = &live {
+                if copy.as_ref() != Some(bytes) {
+                    publish(
+                        stage(&self.sealed_copy_path(), bytes)?,
+                        &self.sealed_copy_path(),
+                    )?;
+                }
             }
         }
-        let doc = serde_json::from_slice(&live)
-            .map_err(|e| Error::msg(format!("registry document corrupt: {e}")))?;
-        Ok((doc, hash))
-    }
-
-    fn rollback_registry(
-        &self,
-        live: &[u8],
-        sealed_hash: &str,
-    ) -> Result<(RegistryDocument, String)> {
-        let sealed = std::fs::read(self.sealed_copy_path()).map_err(|_| {
-            Error::msg(
-                "registry file modified outside va (seal mismatch) and the sealed copy is missing; refusing to adopt it",
-            )
-        })?;
-        if fnv1a_hex(&sealed) != sealed_hash {
-            return Err(Error::msg(
-                "registry file modified outside va and the sealed copy is corrupted; refusing to adopt either",
-            ));
-        }
-        // Evidence first, then rollback: archive the tampered bytes so the
-        // incident is inspectable, then restore the trusted state.
-        let _ = self.record_snapshot(live, "integrity-violation");
-        let doc: RegistryDocument = serde_json::from_slice(&sealed)
-            .map_err(|e| Error::msg(format!("sealed registry corrupt: {e}")))?;
-        eprintln!("va: registry modified outside sanctioned writes; rolled back to sealed state");
-        let hash = self.save_with_hash(&doc, "integrity-rollback")?;
-        Ok((doc, hash))
+        let bytes = live.ok_or_else(|| Error::msg("missing registry"))?;
+        let doc = serde_json::from_slice(&bytes)
+            .map_err(|e| Error(format!("registry document corrupt: {e}")))?;
+        Ok((doc, fnv1a_hex(&bytes), bytes))
     }
 
     /// The declared-chain baseline seals with the registry; a live
@@ -320,33 +432,49 @@ impl Store {
         let Some(want) = meta.get("baseline_hash") else {
             return Ok(());
         };
-        let live = std::fs::read(self.baseline_path()).ok();
+        if !want.is_string() && !want.is_null() {
+            return Err(Error::msg("invalid baseline seal"));
+        }
+        let live = read_optional(&self.baseline_path())?;
         let matches = match (want.as_str(), &live) {
             (Some(want), Some(live)) => fnv1a_hex(live) == want,
             (Some(_), None) | (None, Some(_)) => false,
             (None, None) => true,
         };
         if matches {
+            if let Some(bytes) = &live {
+                let copy = self.sealed_baseline_path();
+                if read_optional(&copy)?.as_ref() != Some(bytes) {
+                    publish(stage(&copy, bytes)?, &copy)?;
+                }
+            }
             return Ok(());
         }
         if let Some(live) = &live {
             let dir = self.snapshots_dir();
-            let _ = std::fs::create_dir_all(&dir);
-            let ts_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or_default();
-            let _ = std::fs::write(dir.join(format!("baseline-violation-{ts_ms}.json")), live);
+            std::fs::create_dir_all(&dir).map_err(io_error)?;
+            let evidence = tempfile::Builder::new()
+                .prefix("baseline-violation-")
+                .suffix(".json")
+                .tempfile_in(&dir)
+                .map_err(io_error)?;
+            std::io::Write::write_all(&mut evidence.as_file(), live).map_err(io_error)?;
+            evidence.keep().map_err(|e| io_error(e.error))?;
         }
         match want.as_str() {
-            Some(_) => {
+            Some(expected) => {
                 let sealed = std::fs::read(self.sealed_baseline_path()).map_err(|_| {
                     Error::msg(
                         "baseline.json modified outside va (seal mismatch) and the sealed copy is missing; refusing to adopt it",
                     )
                 })?;
-                std::fs::write(self.baseline_path(), &sealed)
-                    .map_err(|e| Error::msg(e.to_string()))?;
+                if fnv1a_hex(&sealed) != expected {
+                    return Err(Error::msg("sealed baseline corrupt"));
+                }
+                publish(
+                    stage(&self.baseline_path(), &sealed)?,
+                    &self.baseline_path(),
+                )?;
             }
             None => {
                 std::fs::remove_file(self.baseline_path())
@@ -375,11 +503,9 @@ impl Store {
     /// registry exists yet; skips when the newest snapshot already holds
     /// the same bytes.
     pub fn snapshot(&self, op: &str) -> Result<Option<String>> {
-        let src = self.registry_path();
-        let Ok(current) = std::fs::read(&src) else {
-            return Ok(None);
-        };
-        self.record_snapshot(&current, op)
+        let _guard = self.lock()?;
+        let (_, _, bytes) = self.read_verified()?;
+        self.snapshot_locked(&bytes, op)
     }
 
     /// Record `superseded` — registry bytes about to be (or just)
@@ -387,10 +513,15 @@ impl Store {
     /// the pre-write document; `edit` calls it with the bytes captured
     /// before the editor ran.
     pub fn record_snapshot(&self, superseded: &[u8], op: &str) -> Result<Option<String>> {
+        let _guard = self.lock()?;
+        self.snapshot_locked(superseded, op)
+    }
+
+    fn snapshot_locked(&self, superseded: &[u8], op: &str) -> Result<Option<String>> {
         let dir = self.snapshots_dir();
         std::fs::create_dir_all(&dir).map_err(|e| Error::msg(e.to_string()))?;
         if let Some(latest) = self.snapshots()?.first() {
-            if std::fs::read(dir.join(&latest.name)).ok().as_deref() == Some(superseded) {
+            if read_optional(&dir.join(&latest.name))?.as_deref() == Some(superseded) {
                 return Ok(None);
             }
         }
@@ -406,7 +537,9 @@ impl Store {
             ts_ms += 1;
             name = format!("{ts_ms}.json");
         }
-        std::fs::write(dir.join(&name), superseded).map_err(|e| Error::msg(e.to_string()))?;
+        stage(&dir.join(&name), superseded)?
+            .persist_noclobber(dir.join(&name))
+            .map_err(|e| io_error(e.error))?;
         let line = serde_json::json!({
             "name": name,
             "ts_ms": ts_ms,
@@ -423,7 +556,7 @@ impl Store {
         writeln!(idx, "{line}").map_err(|e| Error::msg(e.to_string()))?;
         let all = self.snapshots()?;
         for old in all.iter().skip(Self::RETAIN) {
-            let _ = std::fs::remove_file(dir.join(&old.name));
+            std::fs::remove_file(dir.join(&old.name)).map_err(io_error)?;
         }
         Ok(Some(name))
     }
@@ -456,6 +589,7 @@ impl Store {
     /// the most recent change. The revert itself snapshots, so undo is
     /// reversible.
     pub fn revert(&self) -> Result<RegistryDocument> {
+        let _guard = self.lock()?;
         let latest = self
             .snapshots()?
             .into_iter()
@@ -497,6 +631,7 @@ impl Store {
     /// through awp like any save, and restoring itself snapshots the
     /// current state — a restore is itself reversible.
     pub fn restore(&self, name: &str) -> Result<RegistryDocument> {
+        let _guard = self.lock()?;
         self.restore_op(name, "restore")
     }
 
@@ -508,7 +643,7 @@ impl Store {
         let text = std::fs::read_to_string(&path).map_err(|e| Error::msg(e.to_string()))?;
         let doc: RegistryDocument = serde_json::from_str(&text)
             .map_err(|e| Error::msg(format!("snapshot corrupt: {e}")))?;
-        self.save(&doc, op)?;
+        self.save_locked(&doc, op)?;
         Ok(doc)
     }
 
@@ -516,7 +651,8 @@ impl Store {
     /// unless `force` is set; colliding ids collect into `conflicts`.
     /// Returns the id lists that were overwritten or skipped.
     pub fn merge(&self, other: RegistryDocument, force: bool) -> Result<MergeReport> {
-        let mut doc = self.load()?;
+        let _guard = self.lock()?;
+        let (mut doc, _) = self.load_locked()?;
         let mut report = MergeReport::default();
         for (id, mut entry) in other.agents {
             // A force-overwritten agent keeps the host declarations the
@@ -538,7 +674,7 @@ impl Store {
         for (id, entry) in other.secrets {
             merge_one(&mut doc.secrets, id, entry, force, &mut report);
         }
-        self.save(&doc, "merge")?;
+        self.save_locked(&doc, "merge")?;
         Ok(report)
     }
 
@@ -924,7 +1060,7 @@ mod tests {
         assert!(!loaded.profiles.contains_key("evil"));
         assert!(loaded.profiles.contains_key("p"));
         let restored = std::fs::read(s.registry_path()).unwrap();
-        assert_eq!(restored, serde_json::to_vec_pretty(&trusted).unwrap());
+        assert_eq!(restored, compact);
         assert_eq!(hash, fnv1a_hex(&restored));
         // The tampered bytes are preserved as incident evidence.
         let commits = s.commits().unwrap();
@@ -943,6 +1079,26 @@ mod tests {
 
     /// `va seal` is the explicit adopt path: reviewed bytes that reached
     /// disk outside `save` become the trusted baseline once they validate.
+    #[test]
+    fn open_recovers_missing_registry_and_rejects_corrupt_baseline() {
+        let (store, dir) = store("recover");
+        let bytes = serde_json::to_vec(&doc_with_profile()).unwrap();
+        std::fs::write(store.registry_path(), &bytes).unwrap();
+        std::fs::write(store.baseline_path(), b"original").unwrap();
+        store.seal("review").unwrap();
+        std::fs::remove_file(store.registry_path()).unwrap();
+        let recovered = Store::open(&dir).unwrap();
+        assert_eq!(recovered.verified_bytes().unwrap(), bytes);
+        std::fs::write(store.sealed_baseline_path(), b"broken").unwrap();
+        std::fs::write(store.baseline_path(), b"other").unwrap();
+        assert!(recovered.save(&doc_with_profile(), "change").is_err());
+        assert_eq!(std::fs::read(store.baseline_path()).unwrap(), b"other");
+        std::fs::remove_file(store.baseline_path()).unwrap();
+        std::fs::create_dir(store.baseline_path()).unwrap();
+        assert!(store.seal("review").is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn seal_adopts_reviewed_file() {
         let (s, dir) = store("adopt");

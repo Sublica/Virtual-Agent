@@ -56,10 +56,10 @@
 use crate::{fnv1a_hex, Error, Result, Store};
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc;
 
 /// Trusted launch settings supplied by the host, never by a session request.
 #[derive(Default, serde::Deserialize)]
@@ -91,7 +91,7 @@ pub struct Custody {
 /// One resolved session/open candidate: the a4aa-shaped open params for
 /// one profile in the selector's chain, plus the custody record the
 /// session carries when this candidate ends up serving it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Candidate {
     /// The profile's backing agent id — the owner scope a session
     /// address may be handed to. A resume binding only ever reaches a
@@ -678,159 +678,6 @@ pub fn open_params(store: &Store, params: &Map<String, Value>) -> Result<(Value,
     Ok((first.params, first.custody))
 }
 
-/// One in-flight session/open the relay is shepherding through the
-/// candidate chain: the host's original request id, the custody of the
-/// candidate currently downstream, the un-attempted remainder, and how
-/// many candidates have been tried so far.
-struct PendingOpen {
-    host_id: Value,
-    /// The candidate currently downstream — kept whole so a stale
-    /// session address can downgrade the same candidate to a fresh open
-    /// instead of spending a chain position on a guaranteed refusal.
-    current: Candidate,
-    rest: VecDeque<Candidate>,
-    attempts: u32,
-    /// Candidates already refused, in order — surfaced as `hops` on the
-    /// terminal failure so the chain's walk is legible afterward.
-    hops: Vec<Value>,
-    /// Already retried once without the resume binding — a second stale
-    /// refusal advances the chain like any other failure.
-    fresh: bool,
-    /// The host's replayUncertain declaration, carried into the live
-    /// session so a mid-run uncertain failure may still fail over.
-    replay_uncertain: bool,
-}
-
-/// A live session's remaining fallback lane: once opened, candidates
-/// that have not been tried stay attached so a *retryable* turn failure
-/// (provider auth, quota, transport) can move the turn to the next
-/// profile instead of dying inside a lane that cannot serve.
-struct LiveSession {
-    /// Custody of the candidate actually serving — updated on failover
-    /// so prompt results pin the lane that did the work, not the one
-    /// that opened first and died.
-    custody: Custody,
-    /// The serving candidate's agent id — the owner scope of this
-    /// session's native id. A failover may hand `native_session` to the
-    /// next candidate only when it belongs to the same agent's store.
-    agent: String,
-    /// The session id inside the serving agent's own store — the
-    /// resumable address a same-agent failover re-attaches to.
-    native_session: String,
-    rest: VecDeque<Candidate>,
-    /// The host-facing session id this downstream session stands in for.
-    host_session: String,
-    /// Host-declared idempotence: an uncertain-effect turn failure may
-    /// replay onto the next candidate instead of dying fail-closed.
-    replay_uncertain: bool,
-}
-
-/// One reopen attempt for a live session after a retryable failure:
-/// which host-facing session it stands in for and the host prompt
-/// request awaiting replay onto the new downstream session.
-struct PendingReopen {
-    host_session: String,
-    /// The downstream session this reopen abandons once a candidate
-    /// answers — closed best-effort on success so a failover cannot
-    /// strand a live agent session inside the a4aa child.
-    superseded: String,
-    /// The superseded session's own address — handed only to reopen
-    /// candidates owned by the same agent.
-    superseded_agent: String,
-    superseded_native: String,
-    current: Candidate,
-    rest: VecDeque<Candidate>,
-    /// The request body being replayed — its `id` stays the host's own
-    /// across hops; only the wire copy is restamped per attempt.
-    prompt: Value,
-    /// The host's request id, carried separately so a multi-hop
-    /// failover never loses it under a relay-minted id.
-    prompt_id: Value,
-    /// The prompt failure that started this reopen chain. When no
-    /// candidate can reopen, the host's `session/prompt` is answered
-    /// with this — the failure that actually killed its turn — not the
-    /// last candidate's `session/open` refusal, which is a different
-    /// operation on a lane the prompt never reached.
-    last_failure: Value,
-    attempts: u32,
-    hops: Vec<Value>,
-    fresh: bool,
-    /// Carried from the live session — the declaration survives every
-    /// hop so a replayed turn can itself fail over again.
-    replay_uncertain: bool,
-}
-
-/// Pending session/opens, keyed by the relay-minted downstream id —
-/// never by the host's own id, which a retry would otherwise answer
-/// twice.
-type Pending = Arc<Mutex<HashMap<String, PendingOpen>>>;
-
-/// Live sessions keyed by the CURRENT downstream session id, plus the
-/// host-facing → downstream alias every inbound call is rewritten
-/// through (a failover changes the downstream id while the host keeps
-/// addressing the original one).
-type Sessions = Arc<Mutex<HashMap<String, LiveSession>>>;
-
-/// In-flight session/prompt calls the relay forwarded downstream, keyed
-/// by the id the downstream will answer — minted for replays, verbatim
-/// for first attempts.
-type InFlightPrompts = Arc<Mutex<HashMap<String, InFlightPrompt>>>;
-
-struct InFlightPrompt {
-    /// Downstream session the prompt went to.
-    session_id: String,
-    /// The id the host expects on the answer.
-    host_id: Value,
-    /// The request body as forwarded — a failover replays it verbatim
-    /// with only the session id and request id restamped.
-    body: Value,
-}
-
-/// Reopen attempts keyed by the relay-minted downstream open id.
-type PendingReopens = Arc<Mutex<HashMap<String, PendingReopen>>>;
-
-/// Downstream ids retired by failover, still mapped to their
-/// host-facing session so events arriving after the hop relabel to the
-/// id the host knows. Bounded — once the cap is exceeded the oldest
-/// promotion evicts first.
-type Retired = Arc<Mutex<VecDeque<(String, String)>>>;
-
-/// Minted ids for relay-initiated session/close calls: their answers
-/// are consumed internally instead of reaching the host.
-type InternalCalls = Arc<Mutex<HashSet<String>>>;
-
-fn id_key(id: &Value) -> String {
-    match id {
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// Retired relabel entries stay only long enough for in-flight events
-/// from a closing session to drain — a failover per turn cannot grow
-/// the relay's memory without bound.
-const RETIRED_CAP: usize = 64;
-
-/// Record `downstream → host` for late-event relabeling, evicting the
-/// oldest entry once the cap is exceeded.
-fn retire(retired: &Retired, downstream: String, host: String) {
-    let mut guard = retired.lock().unwrap();
-    if let Some(pos) = guard.iter().position(|(down, _)| down == &downstream) {
-        guard.remove(pos);
-    }
-    guard.push_back((downstream, host));
-    while guard.len() > RETIRED_CAP {
-        guard.pop_front();
-    }
-}
-
-/// The serve boundary admits only literal env values: a spec naming a
-/// host variable or secret by reference is refused by `a4aa serve` so a
-/// remote client cannot exfiltrate host state. This custody boundary is
-/// trusted and same-uid — it resolves declared references here, turning
-/// registry `secrets` recipes and `hostEnv` indirections into literal
-/// values before the spec crosses the wire. Credentials stay out of the
-/// registry document and out of the wire spec's named references.
 fn resolve_spec_env(
     spec: &mut Value,
     secrets: &std::collections::BTreeMap<String, Vec<awp::SecretRecipe>>,
@@ -882,18 +729,109 @@ fn resolve_spec_env(
     }
 }
 
-/// Write one framed line to the `a4aa serve` child. `None` stdin means
-/// the relay already closed it — the child is on its way down.
-fn write_downstream(child_in: &Mutex<Option<ChildStdin>>, line: &Value) -> bool {
-    let mut guard = child_in.lock().unwrap();
-    match guard.as_mut() {
-        Some(w) => writeln!(w, "{line}").and_then(|_| w.flush()).is_ok(),
-        None => false,
+impl std::fmt::Debug for Candidate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Candidate")
+            .field("agent", &self.agent)
+            .field("params", &"<redacted>")
+            .field("custody", &self.custody)
+            .finish()
     }
 }
 
-/// Produce a bounded, payload-free description of a JSON parse failure
-/// so diagnostics never leak raw input or secrets.
+fn session_key(id: &str) -> Option<String> {
+    (!id.is_empty()).then(|| id.to_owned())
+}
+
+/// Bounded relay channel capacity so a stalled consumer applies backpressure
+/// rather than buffering unbounded frames in memory.
+const EVENT_QUEUE_CAP: usize = 256;
+
+/// Retired relabel entries stay only long enough for in-flight events from a
+/// closing session to drain.
+const RETIRED_CAP: usize = 64;
+
+enum RelayEvent {
+    HostLine(String),
+    HostReadError(io::Error),
+    HostClosed,
+    DownstreamLine(String),
+    DownstreamReadError(io::Error),
+    DownstreamClosed,
+}
+
+enum ControlFlow {
+    Continue,
+    HostWriteFailed(io::Error),
+    DownstreamLost(Option<io::Error>),
+}
+
+/// One in-flight `session/open` shepherded through the candidate chain.
+struct PendingOpen {
+    host_id: Value,
+    current: Candidate,
+    rest: VecDeque<Candidate>,
+    attempts: u32,
+    hops: Vec<Value>,
+    fresh: bool,
+    replay_uncertain: bool,
+}
+
+/// A live session's remaining fallback lane.
+struct LiveSession {
+    custody: Custody,
+    agent: String,
+    native_session: String,
+    rest: VecDeque<Candidate>,
+    host_session: String,
+    replay_uncertain: bool,
+}
+
+/// One reopen attempt for a live session after a retryable turn failure.
+struct PendingReopen {
+    host_session: String,
+    superseded: String,
+    superseded_agent: String,
+    superseded_native: String,
+    current: Candidate,
+    rest: VecDeque<Candidate>,
+    prompt: Value,
+    prompt_id: Value,
+    last_failure: Value,
+    attempts: u32,
+    hops: Vec<Value>,
+    fresh: bool,
+    sent_resume: bool,
+    replay_uncertain: bool,
+}
+
+struct InFlightPrompt {
+    session_id: String,
+    host_id: Value,
+    body: Value,
+    cancelled: bool,
+}
+
+fn write_line(writer: &mut impl io::Write, line: &Value) -> io::Result<()> {
+    writeln!(writer, "{line}")?;
+    writer.flush()
+}
+
+fn write_downstream(
+    child_in: &mut Option<std::process::ChildStdin>,
+    line: &Value,
+) -> io::Result<()> {
+    let Some(writer) = child_in.as_mut() else {
+        return Err(io::Error::new(
+            io::ErrorKind::BrokenPipe,
+            "downstream stdin closed",
+        ));
+    };
+    write_line(writer, line)
+}
+
+/// Produce a bounded, payload-free description of a JSON parse failure so
+/// diagnostics never leak raw input or secrets.
 fn json_parse_error_detail(err: &serde_json::Error) -> String {
     let category = match err.classify() {
         serde_json::error::Category::Syntax => "syntax error",
@@ -905,10 +843,11 @@ fn json_parse_error_detail(err: &serde_json::Error) -> String {
     if column > 0 {
         format!("{category} at column {column}")
     } else {
-        category.to_string()
+        category.to_owned()
     }
 }
 
+#[must_use]
 fn parse_error_reply(err: &serde_json::Error) -> Value {
     serde_json::json!({
         "jsonrpc": "2.0",
@@ -923,14 +862,472 @@ fn parse_error_reply(err: &serde_json::Error) -> Value {
         },
     })
 }
+fn log_stderr(msg: impl std::fmt::Display) {
+    let mut err = io::stderr().lock();
+    let _stderr_closed = writeln!(err, "{msg}").is_err();
+}
 
-/// Spawn `a4aa serve` and run the relay until host stdin closes — EOF
-/// drops the child's stdin, which closes its sessions exactly as a
-/// direct sidecar teardown would.
+/// Single-owner relay routing state.
+struct RelayState {
+    pending: HashMap<Value, PendingOpen>,
+    sessions: HashMap<String, LiveSession>,
+    aliases: HashMap<String, String>,
+    in_flight: HashMap<Value, InFlightPrompt>,
+    reopens: HashMap<Value, PendingReopen>,
+    retired: VecDeque<(String, String)>,
+    internal_calls: HashSet<Value>,
+    cancelled_reopens: HashSet<Value>,
+    pending_downstream_err: Option<io::Error>,
+    next_id: u64,
+    pid: u32,
+}
+
+impl RelayState {
+    fn new() -> Self {
+        Self {
+            pending: HashMap::new(),
+            sessions: HashMap::new(),
+            aliases: HashMap::new(),
+            in_flight: HashMap::new(),
+            reopens: HashMap::new(),
+            retired: VecDeque::new(),
+            internal_calls: HashSet::new(),
+            cancelled_reopens: HashSet::new(),
+            pending_downstream_err: None,
+            next_id: 0,
+            pid: std::process::id(),
+        }
+    }
+
+    fn take_downstream_err(&mut self) -> Option<io::Error> {
+        self.pending_downstream_err.take()
+    }
+
+    fn mint_id(&mut self, prefix: &str) -> Value {
+        let id = self.next_id;
+        self.next_id = self.next_id.wrapping_add(1);
+        Value::String(format!("{prefix}-{}-{id}", self.pid))
+    }
+
+    fn retire(&mut self, downstream: String, host: String) {
+        if let Some(pos) = self
+            .retired
+            .iter()
+            .position(|(down, _)| down == &downstream)
+        {
+            self.retired.remove(pos);
+        }
+        self.retired.push_back((downstream, host));
+        while self.retired.len() > RETIRED_CAP {
+            self.retired.pop_front();
+        }
+    }
+
+    fn install_live_session(&mut self, downstream: String, live: LiveSession) {
+        self.aliases
+            .insert(live.host_session.clone(), downstream.clone());
+        if live.native_session != downstream.as_str() {
+            if let Some(native_alias) = session_key(&live.native_session) {
+                self.aliases.insert(native_alias, downstream.clone());
+            }
+        }
+        self.sessions.insert(downstream, live);
+    }
+
+    fn resolve_event_host_session(&self, sid: &String) -> Option<&String> {
+        self.sessions
+            .get(sid)
+            .map(|live| &live.host_session)
+            .or_else(|| {
+                self.retired
+                    .iter()
+                    .find(|(down, _)| down == sid)
+                    .map(|(_, host)| host)
+            })
+    }
+
+    fn invalidate_reopens_for(
+        &mut self,
+        target_session: Option<&String>,
+        target_alias: Option<&String>,
+        reason: &str,
+        stdout: &mut impl Write,
+    ) -> ControlFlow {
+        let matching: Vec<Value> = self
+            .reopens
+            .iter()
+            .filter(|(_, r)| {
+                target_session.is_some_and(|s| &r.superseded == s)
+                    || target_alias.is_some_and(|a| &r.host_session == a)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        for key in matching {
+            if let Some(reopen) = self.reopens.remove(&key) {
+                if reason == "cancelled" {
+                    if let Some(live) = self.sessions.get_mut(&reopen.superseded) {
+                        let mut restored = VecDeque::with_capacity(1 + reopen.rest.len());
+                        restored.push_back(reopen.current);
+                        restored.extend(reopen.rest);
+                        restored.extend(std::mem::take(&mut live.rest));
+                        live.rest = restored;
+                    }
+                }
+                self.cancelled_reopens.insert(key);
+                let cancelled = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": reopen.prompt_id,
+                    "error": {
+                        "code": -32001,
+                        "message": format!("session/prompt aborted: {reason}"),
+                        "data": { "stage": "session/prompt", "code": reason }
+                    },
+                });
+                if let Err(err) = write_line(stdout, &cancelled) {
+                    return ControlFlow::HostWriteFailed(err);
+                }
+            }
+        }
+        ControlFlow::Continue
+    }
+
+    fn handle_host_line(
+        &mut self,
+        store: &Store,
+        line: &str,
+        child_in: &mut Option<ChildStdin>,
+        stdout: &mut impl Write,
+    ) -> ControlFlow {
+        if line.trim().is_empty() {
+            return ControlFlow::Continue;
+        }
+        let mut message: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => {
+                let reply = parse_error_reply(&e);
+                return match write_line(stdout, &reply) {
+                    Ok(()) => ControlFlow::Continue,
+                    Err(err) => ControlFlow::HostWriteFailed(err),
+                };
+            }
+        };
+
+        let is_open = message.get("method").and_then(Value::as_str) == Some("session/open");
+        if is_open {
+            if let Some(reply) = self.prepare_open_request(store, &mut message) {
+                return match write_line(stdout, &reply) {
+                    Ok(()) => ControlFlow::Continue,
+                    Err(err) => ControlFlow::HostWriteFailed(err),
+                };
+            }
+        }
+        if let ControlFlow::HostWriteFailed(err) =
+            self.track_host_session_request(&mut message, stdout)
+        {
+            return ControlFlow::HostWriteFailed(err);
+        }
+
+        match write_downstream(child_in, &message) {
+            Ok(()) => ControlFlow::Continue,
+            Err(err) => {
+                log_stderr(format!("va serve: downstream write failed: {err}"));
+                ControlFlow::DownstreamLost(Some(err))
+            }
+        }
+    }
+
+    fn prepare_open_request(&mut self, store: &Store, message: &mut Value) -> Option<Value> {
+        let id = message.get("id").cloned();
+        let params_val = message.get("params").cloned().unwrap_or(Value::Null);
+        let empty = Map::new();
+        let params_obj = params_val.as_object().unwrap_or(&empty);
+        let chain = match open_chain(store, params_obj) {
+            Ok(chain) => chain,
+            Err(e) => {
+                return Some(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id.unwrap_or(Value::Null),
+                    "error": {
+                        "code": -32602,
+                        "message": e.to_string(),
+                        "data": { "stage": "resolve" }
+                    },
+                }));
+            }
+        };
+        let mut rest: VecDeque<Candidate> = chain.into();
+        let Some(first) = rest.pop_front() else {
+            return Some(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id.unwrap_or(Value::Null),
+                "error": {
+                    "code": -32602,
+                    "message": "session/open resolved no candidates",
+                    "data": { "stage": "resolve" }
+                },
+            }));
+        };
+        if let Some(obj) = message.as_object_mut() {
+            obj.insert("params".into(), first.params.clone());
+            if let Some(host_id) = id {
+                let internal = self.mint_id("va-open");
+                let replay_uncertain = params_obj
+                    .get("replayUncertain")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                obj.insert("id".into(), internal.clone());
+                self.pending.insert(
+                    internal,
+                    PendingOpen {
+                        host_id,
+                        current: first,
+                        rest,
+                        attempts: 1,
+                        hops: Vec::new(),
+                        fresh: false,
+                        replay_uncertain,
+                    },
+                );
+            }
+        }
+        None
+    }
+
+    fn track_host_session_request(
+        &mut self,
+        message: &mut Value,
+        stdout: &mut impl Write,
+    ) -> ControlFlow {
+        let Some(method) = message
+            .get("method")
+            .and_then(Value::as_str)
+            .filter(|m| m.starts_with("session/"))
+            .map(str::to_owned)
+        else {
+            return ControlFlow::Continue;
+        };
+        let host_alias = message
+            .get("params")
+            .and_then(|p| p.get("sessionId"))
+            .and_then(Value::as_str)
+            .and_then(session_key);
+        let mapped_sid = host_alias
+            .as_ref()
+            .and_then(|alias| self.aliases.get(alias).cloned());
+        if let (Some(alias), Some(current)) = (&host_alias, &mapped_sid) {
+            if current.as_str() != alias.as_str() {
+                if let Some(params) = message.get_mut("params").and_then(Value::as_object_mut) {
+                    params.insert(
+                        "sessionId".into(),
+                        Value::String(current.as_str().to_owned()),
+                    );
+                }
+            }
+        }
+        let effective_sid = mapped_sid.or_else(|| {
+            message
+                .get("params")
+                .and_then(|p| p.get("sessionId"))
+                .and_then(Value::as_str)
+                .and_then(session_key)
+        });
+        if method == "session/prompt" {
+            if let (Some(id), Some(sid)) = (message.get("id").cloned(), effective_sid) {
+                self.in_flight.insert(
+                    id.clone(),
+                    InFlightPrompt {
+                        session_id: sid,
+                        host_id: id,
+                        body: message.clone(),
+                        cancelled: false,
+                    },
+                );
+            }
+            return ControlFlow::Continue;
+        }
+        if method == "session/cancel" {
+            // Cancel aborts in-flight turn/failover reopen while leaving the
+            // session itself open, matching `a4aa` cancel vs close semantics.
+            for prompt in self.in_flight.values_mut() {
+                if effective_sid
+                    .as_ref()
+                    .is_some_and(|s| &prompt.session_id == s)
+                    || host_alias.as_ref().is_some_and(|a| {
+                        self.sessions
+                            .get(&prompt.session_id)
+                            .is_some_and(|live| &live.host_session == a)
+                    })
+                {
+                    prompt.cancelled = true;
+                }
+            }
+            return self.invalidate_reopens_for(
+                effective_sid.as_ref(),
+                host_alias.as_ref(),
+                "cancelled",
+                stdout,
+            );
+        }
+        if matches!(method.as_str(), "session/close" | "session/delete") {
+            let flow = self.invalidate_reopens_for(
+                effective_sid.as_ref(),
+                host_alias.as_ref(),
+                "session_closed",
+                stdout,
+            );
+            if let Some(sid) = &effective_sid {
+                self.sessions.remove(sid);
+                self.aliases
+                    .retain(|host, down| host.as_str() != sid.as_str() && down != sid);
+            }
+            if let Some(alias) = &host_alias {
+                self.retired.retain(|(down, host)| {
+                    host != alias && effective_sid.as_ref().is_none_or(|sid| down != sid)
+                });
+            }
+            return flow;
+        }
+        ControlFlow::Continue
+    }
+
+    fn handle_cancelled_reopen_reply(
+        &mut self,
+        message: &Value,
+        child_in: &mut Option<ChildStdin>,
+    ) {
+        let Some(late_sid) = message
+            .get("result")
+            .and_then(|r| r.get("sessionId"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        else {
+            return;
+        };
+        let close_id = self.mint_id("va-close");
+        let close_msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": close_id,
+            "method": "session/close",
+            "params": { "sessionId": late_sid },
+        });
+        match write_downstream(child_in, &close_msg) {
+            Ok(()) => {
+                self.internal_calls.insert(close_id);
+            }
+            Err(err) => {
+                log_stderr(format!(
+                    "va serve: failed closing late cancelled reopen session: {err}"
+                ));
+                self.pending_downstream_err = Some(err);
+            }
+        }
+    }
+
+    fn handle_downstream_line(
+        &mut self,
+        line: &str,
+        child_in: &mut Option<ChildStdin>,
+        stdout: &mut impl Write,
+    ) -> ControlFlow {
+        if line.trim().is_empty() {
+            return ControlFlow::Continue;
+        }
+        let mut message: Value = match serde_json::from_str(line) {
+            Ok(v) => v,
+            Err(e) => {
+                log_stderr(format!(
+                    "va serve: dropped non-JSON downstream line ({} bytes: {})",
+                    line.len(),
+                    json_parse_error_detail(&e)
+                ));
+                return ControlFlow::Continue;
+            }
+        };
+
+        if message.get("method").is_none() {
+            if let Some(id) = message.get("id") {
+                let key = id.clone();
+                if self.internal_calls.remove(&key) {
+                    return ControlFlow::Continue;
+                }
+                if self.cancelled_reopens.remove(&key) {
+                    self.handle_cancelled_reopen_reply(&message, child_in);
+                    return ControlFlow::Continue;
+                }
+                if let Some(reopen) = self.reopens.remove(&key) {
+                    let Some(out) = self.handle_reopen_reply(reopen, message, child_in) else {
+                        return ControlFlow::Continue;
+                    };
+                    return match write_line(stdout, &out) {
+                        Ok(()) => ControlFlow::Continue,
+                        Err(err) => ControlFlow::HostWriteFailed(err),
+                    };
+                }
+                if let Some(open) = self.pending.remove(&key) {
+                    let Some(out) = self.handle_open_reply(open, message, child_in) else {
+                        return ControlFlow::Continue;
+                    };
+                    return match write_line(stdout, &out) {
+                        Ok(()) => ControlFlow::Continue,
+                        Err(err) => ControlFlow::HostWriteFailed(err),
+                    };
+                }
+                if let Some(prompt) = self.in_flight.remove(&key) {
+                    let Some(out) = self.handle_prompt_reply(prompt, message, child_in) else {
+                        return ControlFlow::Continue;
+                    };
+                    return match write_line(stdout, &out) {
+                        Ok(()) => ControlFlow::Continue,
+                        Err(err) => ControlFlow::HostWriteFailed(err),
+                    };
+                }
+            }
+        } else if matches!(
+            message.get("method").and_then(Value::as_str),
+            Some("session/event" | "permission/request")
+        ) {
+            if let Some(sid) = message
+                .get("params")
+                .and_then(|p| p.get("sessionId"))
+                .and_then(Value::as_str)
+                .and_then(session_key)
+            {
+                if let Some(host_id) = self.resolve_event_host_session(&sid) {
+                    if host_id.as_str() != sid.as_str() {
+                        let rewritten = Value::String(host_id.as_str().to_owned());
+                        if let Some(params) =
+                            message.get_mut("params").and_then(Value::as_object_mut)
+                        {
+                            params.insert("sessionId".into(), rewritten);
+                        }
+                    }
+                }
+            }
+        }
+
+        match write_line(stdout, &message) {
+            Ok(()) => ControlFlow::Continue,
+            Err(err) => ControlFlow::HostWriteFailed(err),
+        }
+    }
+}
+
+/// Spawn `a4aa serve` and run the relay until host stdin closes.
+///
+/// # Errors
+/// Returns an error if the adapter binary cannot be spawned or its stdio
+/// pipes are unavailable.
 pub fn run(store: &Store) -> Result<()> {
     run_with_runtime(store, Runtime::default())
 }
 
+/// Spawn `a4aa serve` using host-supplied [`Runtime`] settings and run the
+/// single-owner relay loop until shutdown.
+///
+/// # Errors
+/// Returns [`Error::msg("adapter program must not be empty")`] if the program path is empty,
+/// [`Error::SpawnAdapter`] if spawning fails, or [`Error::IoContext`] on
+/// transport read/write errors.
 pub fn run_with_runtime(store: &Store, runtime: Runtime) -> Result<()> {
     let program = runtime
         .adapter_program
@@ -940,700 +1337,1099 @@ pub fn run_with_runtime(store: &Store, runtime: Runtime) -> Result<()> {
         return Err(Error::msg("adapter program must not be empty"));
     }
     let mut command = Command::new(program);
-    // va is the local custody host: callers on this wire are already trusted
-    // with the host environment, so InheritAll specs may cross the boundary.
     command.arg("serve").arg("--trust-host-env");
-    // Dispatched-custody marker: spec environments that inherit the host
-    // carry it into the agent's tool processes, so `va` can tell a
-    // session's write attempt from an operator shell. The a4aa/awp
-    // ancestry walk in `va` covers specs that sanitize env.
     command.env("VA_CUSTODY_TREE", "1");
     let mut child: Child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
-        .map_err(|e| Error::msg(format!("spawn a4aa serve: {e}")))?;
-    // Shared with the upstream thread so a failed open can be retried on
-    // the next candidate. The Option lets EOF close the child's stdin
-    // even while the upstream thread still holds an Arc.
-    let child_in = Arc::new(Mutex::new(child.stdin.take()));
-    let child_out = child.stdout.take().expect("piped stdout");
-
-    let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
-    let sessions: Sessions = Arc::new(Mutex::new(HashMap::new()));
-    let aliases: Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
-    let in_flight: InFlightPrompts = Arc::new(Mutex::new(HashMap::new()));
-    let reopens: PendingReopens = Arc::new(Mutex::new(HashMap::new()));
-    let retired: Retired = Arc::new(Mutex::new(VecDeque::new()));
-    let internal_calls: InternalCalls = Arc::new(Mutex::new(HashSet::new()));
-    // Downstream ids for relayed opens: `va-open-<pid>-<n>` — minted so a
-    // host-chosen id cannot be mistaken for a failover attempt.
-    let attempts = Arc::new(AtomicU64::new(0));
-    let mint_id = |counter: &AtomicU64| {
-        format!(
-            "va-open-{}-{}",
-            std::process::id(),
-            counter.fetch_add(1, Ordering::Relaxed)
-        )
-    };
-    let upstream = {
-        let pending = Arc::clone(&pending);
-        let sessions = Arc::clone(&sessions);
-        let aliases = Arc::clone(&aliases);
-        let in_flight = Arc::clone(&in_flight);
-        let reopens = Arc::clone(&reopens);
-        let retired = Arc::clone(&retired);
-        let internal_calls = Arc::clone(&internal_calls);
-        let child_in = Arc::clone(&child_in);
-        let attempts = Arc::clone(&attempts);
-        std::thread::spawn(move || {
-            let stdout = std::io::stdout();
-            // Lock per write, not for the whole relay: the input thread
-            // must be able to answer a failed session/open while a live
-            // session's events are flowing through here.
-            for line in BufReader::new(child_out).lines() {
-                let Ok(line) = line else { break };
-                if line.trim().is_empty() {
-                    continue;
-                }
-                let mut v: Value = match serde_json::from_str(&line) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let mut err = std::io::stderr().lock();
-                        let _ = writeln!(
-                            err,
-                            "va serve: dropped non-JSON downstream line ({} bytes: {})",
-                            line.len(),
-                            json_parse_error_detail(&e)
-                        );
-                        continue;
-                    }
-                };
-                if v.get("method").is_none() {
-                    if let Some(id) = v.get("id") {
-                        let key = id_key(id);
-                        // A relay-initiated session/close answer: consume
-                        // it — the host never sent this request.
-                        if internal_calls.lock().unwrap().remove(&key) {
-                            continue;
-                        }
-                        // A reopen answer for a session whose turn failed
-                        // retryably: success aliases the host-facing id
-                        // onto the new downstream session and replays the
-                        // prompt; failure walks the same candidate chain.
-                        let reopen = reopens.lock().unwrap().remove(&key);
-                        if let Some(mut reopen) = reopen {
-                            if v.get("result").is_none() {
-                                reopen
-                                    .hops
-                                    .push(hop_record(&reopen.current.custody, &v["error"]));
-                                // A stale session address downgrades the
-                                // same candidate to a fresh open once —
-                                // the address, not the candidate, failed.
-                                if !reopen.fresh
-                                    && reopen.current.params.get("resume").is_some()
-                                    && stale_session_refusal(&v["error"])
-                                {
-                                    let internal = mint_id(&attempts);
-                                    let retry = serde_json::json!({
-                                        "jsonrpc": "2.0",
-                                        "id": internal,
-                                        "method": "session/open",
-                                        "params": params_without_resume(&reopen.current.params),
-                                    });
-                                    if write_downstream(&child_in, &retry) {
-                                        reopen.fresh = true;
-                                        reopens.lock().unwrap().insert(internal, reopen);
-                                        continue;
-                                    }
-                                }
-                                if let Some(next) = reopen.rest.pop_front() {
-                                    let internal = mint_id(&attempts);
-                                    let retry = serde_json::json!({
-                                        "jsonrpc": "2.0",
-                                        "id": internal,
-                                        "method": "session/open",
-                                        "params": failover_params(
-                                            &next,
-                                            &reopen.superseded_agent,
-                                            &reopen.superseded_native,
-                                        ),
-                                    });
-                                    if write_downstream(&child_in, &retry) {
-                                        reopens.lock().unwrap().insert(
-                                            internal,
-                                            PendingReopen {
-                                                current: next,
-                                                attempts: reopen.attempts + 1,
-                                                fresh: false,
-                                                ..reopen
-                                            },
-                                        );
-                                        continue;
-                                    }
-                                }
-                                // The chain is spent (or downstream is
-                                // gone): the host's prompt is answered
-                                // with the failure that actually killed
-                                // its turn, annotated with how many
-                                // reopen candidates it took to give up —
-                                // a refused candidate's session/open
-                                // error never impersonates the prompt's
-                                // own outcome.
-                                if reopen.last_failure.is_object() {
-                                    v.as_object_mut()
-                                        .unwrap()
-                                        .insert("error".into(), reopen.last_failure);
-                                }
-                                if let Some(error) = v.get_mut("error").filter(|e| e.is_object()) {
-                                    annotate_chain_failure(error, reopen.attempts, &reopen.hops);
-                                }
-                                v.as_object_mut()
-                                    .unwrap()
-                                    .insert("id".into(), reopen.prompt_id.clone());
-                            } else {
-                                let new_session = v["result"]["sessionId"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .to_string();
-                                let new_native = v["result"]["nativeSessionId"]
-                                    .as_str()
-                                    .filter(|id| !id.is_empty())
-                                    .unwrap_or(&new_session)
-                                    .to_string();
-                                // Captured before the reopen's fields
-                                // move into the new LiveSession.
-                                let superseded = reopen.superseded.clone();
-                                let host_session = reopen.host_session.clone();
-                                {
-                                    let mut map = aliases.lock().unwrap();
-                                    map.insert(host_session.clone(), new_session.clone());
-                                    if new_native != new_session {
-                                        map.insert(new_native.clone(), new_session.clone());
-                                    }
-                                }
-                                sessions.lock().unwrap().insert(
-                                    new_session.clone(),
-                                    LiveSession {
-                                        custody: reopen.current.custody.clone(),
-                                        agent: reopen.current.agent.clone(),
-                                        native_session: new_native.clone(),
-                                        rest: reopen.rest,
-                                        host_session: reopen.host_session,
-                                        replay_uncertain: reopen.replay_uncertain,
-                                    },
-                                );
-                                if let Some(result) =
-                                    v.get_mut("result").and_then(Value::as_object_mut)
-                                {
-                                    result.insert(
-                                        "sessionAddress".into(),
-                                        serde_json::json!({
-                                            "agent": reopen.current.agent,
-                                            "session": new_native,
-                                        }),
-                                    );
-                                }
-                                // The superseded downstream session is
-                                // abandoned from here on: drop its live
-                                // entry (and the Candidate chain it still
-                                // held), keep a bounded relabel alias for
-                                // late events, then close it best-effort
-                                // so the a4aa child does not accumulate a
-                                // live agent session per failover. A
-                                // failed close must not break the
-                                // failover — the new session serves.
-                                // Prompts still in flight on it stay
-                                // tracked: the close settles them with
-                                // honest errors under their own ids.
-                                sessions.lock().unwrap().remove(&superseded);
-                                retire(&retired, superseded.clone(), host_session);
-                                let close_id = format!(
-                                    "va-close-{}-{}",
-                                    std::process::id(),
-                                    attempts.fetch_add(1, Ordering::Relaxed)
-                                );
-                                if write_downstream(
-                                    &child_in,
-                                    &serde_json::json!({
-                                        "jsonrpc": "2.0", "id": close_id,
-                                        "method": "session/close",
-                                        "params": {"sessionId": superseded},
-                                    }),
-                                ) {
-                                    internal_calls.lock().unwrap().insert(close_id);
-                                }
-                                let internal = mint_id(&attempts);
-                                let mut replay = reopen.prompt.clone();
-                                replay["params"]["sessionId"] = Value::String(new_session.clone());
-                                replay["id"] = Value::String(internal.clone());
-                                // The stored body keeps the host's own id —
-                                // only the wire copy wears a minted one, so
-                                // a further failover still knows whom to
-                                // answer.
-                                let mut stored = replay.clone();
-                                stored["id"] = reopen.prompt_id.clone();
-                                in_flight.lock().unwrap().insert(
-                                    internal,
-                                    InFlightPrompt {
-                                        session_id: new_session,
-                                        host_id: reopen.prompt_id.clone(),
-                                        body: stored,
-                                    },
-                                );
-                                if write_downstream(&child_in, &replay) {
-                                    continue;
-                                }
-                                v = serde_json::json!({
-                                    "jsonrpc": "2.0",
-                                    "id": reopen.prompt_id,
-                                    "error": {"code": -32603,
-                                        "message": "agent_protocol_failed [session/open]: downstream transport lost",
-                                        "data": {"stage": "session/open", "code": "transport_error"}},
-                                });
-                            }
-                        } else {
-                            let open = pending.lock().unwrap().remove(&key);
-                            if let Some(mut open) = open {
-                                if v.get("result").is_none() {
-                                    open.hops
-                                        .push(hop_record(&open.current.custody, &v["error"]));
-                                    // A stale session address downgrades
-                                    // the same candidate to a fresh open
-                                    // once: the address, not the
-                                    // candidate, failed. A failed
-                                    // session/open registered no
-                                    // downstream session (a4aa only
-                                    // registers on success), so retries
-                                    // and chain advances have nothing to
-                                    // close.
-                                    if !open.fresh
-                                        && open.current.params.get("resume").is_some()
-                                        && stale_session_refusal(&v["error"])
-                                    {
-                                        let internal = mint_id(&attempts);
-                                        let retry = serde_json::json!({
-                                            "jsonrpc": "2.0",
-                                            "id": internal,
-                                            "method": "session/open",
-                                            "params": params_without_resume(&open.current.params),
-                                        });
-                                        if write_downstream(&child_in, &retry) {
-                                            open.fresh = true;
-                                            pending.lock().unwrap().insert(internal, open);
-                                            continue;
-                                        }
-                                    }
-                                    if let Some(next) = open.rest.pop_front() {
-                                        let internal = mint_id(&attempts);
-                                        let retry = serde_json::json!({
-                                            "jsonrpc": "2.0",
-                                            "id": internal,
-                                            "method": "session/open",
-                                            "params": next.params,
-                                        });
-                                        if write_downstream(&child_in, &retry) {
-                                            pending.lock().unwrap().insert(
-                                                internal,
-                                                PendingOpen {
-                                                    host_id: open.host_id,
-                                                    current: next,
-                                                    rest: open.rest,
-                                                    attempts: open.attempts + 1,
-                                                    hops: open.hops,
-                                                    fresh: false,
-                                                    replay_uncertain: open.replay_uncertain,
-                                                },
-                                            );
-                                            continue;
-                                        }
-                                    }
-                                    // The chain is spent (or downstream is
-                                    // gone): the last failure is the host's
-                                    // answer, annotated with how many
-                                    // candidates it took to get there and
-                                    // what each one refused — but only once
-                                    // the chain actually walked: a lone
-                                    // candidate's refusal passes through as
-                                    // the downstream answered it.
-                                    if open.attempts > 1 {
-                                        if let Some(error) =
-                                            v.get_mut("error").filter(|e| e.is_object())
-                                        {
-                                            annotate_chain_failure(
-                                                error,
-                                                open.attempts,
-                                                &open.hops,
-                                            );
-                                        }
-                                    }
-                                } else if let Some(result) =
-                                    v.get_mut("result").and_then(Value::as_object_mut)
-                                {
-                                    if let Some(session_id) =
-                                        result.get("sessionId").and_then(Value::as_str)
-                                    {
-                                        let session_id = session_id.to_string();
-                                        let native = result
-                                            .get("nativeSessionId")
-                                            .and_then(Value::as_str)
-                                            .filter(|id| !id.is_empty())
-                                            .unwrap_or(&session_id)
-                                            .to_string();
-                                        {
-                                            let mut map = aliases.lock().unwrap();
-                                            map.insert(session_id.clone(), session_id.clone());
-                                            if native != session_id {
-                                                map.insert(native.clone(), session_id.clone());
-                                            }
-                                        }
-                                        sessions.lock().unwrap().insert(
-                                            session_id.clone(),
-                                            LiveSession {
-                                                custody: open.current.custody.clone(),
-                                                agent: open.current.agent.clone(),
-                                                native_session: native.clone(),
-                                                rest: open.rest.clone(),
-                                                host_session: session_id.clone(),
-                                                replay_uncertain: open.replay_uncertain,
-                                            },
-                                        );
-                                        // The resumable address the host
-                                        // persists: the owning agent plus
-                                        // the session's id inside its own
-                                        // store — self-describing across
-                                        // processes, never guessed.
-                                        result.insert(
-                                            "sessionAddress".into(),
-                                            serde_json::json!({
-                                                "agent": open.current.agent,
-                                                "session": native,
-                                            }),
-                                        );
-                                    }
-                                    result.insert(
-                                        "custody".into(),
-                                        serde_json::to_value(&open.current.custody)
-                                            .unwrap_or(Value::Null),
-                                    );
-                                }
-                                if let Some(obj) = v.as_object_mut() {
-                                    obj.insert("id".into(), open.host_id);
-                                }
-                            }
-                        }
-                        // A session/prompt answer: success passes through
-                        // under the host's id; a *retryable* failure moves
-                        // the turn onto the session's next candidate
-                        // before the host sees anything.
-                        let prompt = in_flight.lock().unwrap().remove(&key);
-                        if let Some(prompt) = prompt {
-                            // Replay only a certain non-effect: retryable
-                            // marks a fresh attempt may succeed, while
-                            // uncertainEffect admits the request may have
-                            // been served already — replaying that could
-                            // double-bill or duplicate work. A session
-                            // opened with replayUncertain declares the
-                            // workload idempotent, lifting that guard so
-                            // a mid-run death still fails over.
-                            let retryable = v.get("error").is_some()
-                                && v["error"]["data"]["retryable"].as_bool().unwrap_or(false)
-                                && (!v["error"]["data"]["uncertainEffect"]
-                                    .as_bool()
-                                    .unwrap_or(false)
-                                    || sessions
-                                        .lock()
-                                        .unwrap()
-                                        .get(&prompt.session_id)
-                                        .map(|live| live.replay_uncertain)
-                                        .unwrap_or(false));
-                            let mut next_lane = None;
-                            if retryable {
-                                if let Some(live) =
-                                    sessions.lock().unwrap().get_mut(&prompt.session_id)
-                                {
-                                    if let Some(next) = live.rest.pop_front() {
-                                        next_lane = Some((
-                                            next,
-                                            live.rest.clone(),
-                                            live.agent.clone(),
-                                            live.native_session.clone(),
-                                            live.host_session.clone(),
-                                            live.replay_uncertain,
-                                        ));
-                                    }
-                                }
-                            }
-                            match (retryable, next_lane) {
-                                (
-                                    true,
-                                    Some((
-                                        next,
-                                        remaining,
-                                        superseded_agent,
-                                        superseded_native,
-                                        host_session,
-                                        replay_uncertain,
-                                    )),
-                                ) => {
-                                    let internal = mint_id(&attempts);
-                                    if write_downstream(
-                                        &child_in,
-                                        &serde_json::json!({
-                                            "jsonrpc": "2.0",
-                                            "id": internal,
-                                            "method": "session/open",
-                                            "params": failover_params(
-                                                &next,
-                                                &superseded_agent,
-                                                &superseded_native,
-                                            ),
-                                        }),
-                                    ) {
-                                        reopens.lock().unwrap().insert(
-                                            internal,
-                                            PendingReopen {
-                                                host_session,
-                                                superseded: prompt.session_id.clone(),
-                                                superseded_agent,
-                                                superseded_native,
-                                                current: next,
-                                                rest: remaining,
-                                                prompt: prompt.body,
-                                                prompt_id: prompt.host_id,
-                                                last_failure: v["error"].clone(),
-                                                attempts: 1,
-                                                hops: Vec::new(),
-                                                fresh: false,
-                                                replay_uncertain,
-                                            },
-                                        );
-                                        continue;
-                                    }
-                                    v.as_object_mut()
-                                        .unwrap()
-                                        .insert("id".into(), prompt.host_id);
-                                }
-                                _ => {
-                                    if let Some(obj) = v.as_object_mut() {
-                                        obj.insert("id".into(), prompt.host_id);
-                                        // A served prompt pins the custody
-                                        // of the candidate that actually
-                                        // answered — after failover this
-                                        // names the fallback lane, not the
-                                        // one that opened first and died.
-                                        if let Some(result) =
-                                            obj.get_mut("result").and_then(Value::as_object_mut)
-                                        {
-                                            let custody = sessions
-                                                .lock()
-                                                .unwrap()
-                                                .get(&prompt.session_id)
-                                                .map(|live| live.custody.clone());
-                                            if let Some(custody) = custody {
-                                                result.insert(
-                                                    "custody".into(),
-                                                    serde_json::to_value(custody)
-                                                        .unwrap_or(Value::Null),
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                } else if matches!(
-                    v.get("method").and_then(Value::as_str),
-                    Some("session/event" | "permission/request")
-                ) {
-                    // Both messages address the current downstream session.
-                    // Keep the host-facing session ID stable across failover.
-                    if let Some(sid) = v["params"]["sessionId"].as_str() {
-                        let host_id = sessions
-                            .lock()
-                            .unwrap()
-                            .get(sid)
-                            .map(|l| l.host_session.clone())
-                            .or_else(|| {
-                                retired
-                                    .lock()
-                                    .unwrap()
-                                    .iter()
-                                    .find(|pair| pair.0.as_str() == sid)
-                                    .map(|pair| pair.1.clone())
-                            });
-                        if let Some(host_id) = host_id {
-                            if host_id != sid {
-                                v["params"]["sessionId"] = Value::String(host_id);
-                            }
-                        }
-                    }
-                }
-                let mut out = stdout.lock();
-                let _ = writeln!(out, "{v}");
-                let _ = out.flush();
-            }
-            // Downstream EOF: the a4aa child is gone, so every call it still
-            // owes an answer fails here instead of hanging the host on a dead
-            // lane. Prompt losses are uncertain — the turn may have executed
-            // before the pipe broke.
-            let lost = |id: &Value, stage: &str| {
-                serde_json::json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "error": {"code": -32603,
-                        "message": format!("agent_protocol_failed [{stage}]: downstream transport lost"),
-                        "data": {"stage": stage, "code": "transport_error", "uncertainEffect": true}},
-                })
-            };
-            let mut out = stdout.lock();
-            for (_, open) in pending.lock().unwrap().drain() {
-                let _ = writeln!(out, "{}", lost(&open.host_id, "session/open"));
-            }
-            for (_, reopen) in reopens.lock().unwrap().drain() {
-                let _ = writeln!(out, "{}", lost(&reopen.prompt_id, "session/prompt"));
-            }
-            for (_, prompt) in in_flight.lock().unwrap().drain() {
-                let _ = writeln!(out, "{}", lost(&prompt.host_id, "session/prompt"));
-            }
-            let _ = out.flush();
-        })
+        .map_err(crate::io_error)?;
+    let mut child_in = child.stdin.take();
+    let Some(child_out) = child.stdout.take() else {
+        return Err(Error::msg("missing downstream pipe"));
     };
 
-    let stdin = std::io::stdin();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let mut v: Value = match serde_json::from_str(&line) {
-            Ok(v) => v,
-            Err(e) => {
-                let reply = parse_error_reply(&e);
-                let stdout = std::io::stdout();
-                let mut out = stdout.lock();
-                let _ = writeln!(out, "{reply}");
-                let _ = out.flush();
-                continue;
-            }
-        };
-        let is_open = v.get("method").and_then(Value::as_str) == Some("session/open");
-        if is_open {
-            let id = v.get("id").cloned();
-            let params = v.get("params").cloned().unwrap_or(Value::Null);
-            let empty = Map::new();
-            let params_obj = params.as_object().unwrap_or(&empty);
-            match open_chain(store, params_obj) {
-                Ok(chain) => {
-                    let mut rest: VecDeque<Candidate> = chain.into();
-                    let first = rest.pop_front().expect("open_chain never empties");
-                    v.as_object_mut()
-                        .unwrap()
-                        .insert("params".into(), first.params.clone());
-                    // Only requests expecting a reply get a pending
-                    // failover slot — a notification has no answer for
-                    // the relay to shepherd, so its primary candidate
-                    // goes through as-is.
-                    if let Some(id) = id {
-                        let internal = mint_id(&attempts);
-                        pending.lock().unwrap().insert(
-                            internal.clone(),
-                            PendingOpen {
-                                host_id: id,
-                                current: first,
-                                rest,
-                                attempts: 1,
-                                hops: Vec::new(),
-                                fresh: false,
-                                replay_uncertain: params_obj
-                                    .get("replayUncertain")
-                                    .and_then(Value::as_bool)
-                                    .unwrap_or(false),
-                            },
-                        );
-                        v.as_object_mut()
-                            .unwrap()
-                            .insert("id".into(), Value::String(internal));
-                    }
-                }
-                Err(e) => {
-                    let reply = serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "id": id.unwrap_or(Value::Null),
-                        "error": {"code": -32602, "message": e.to_string(),
-                                  "data": {"stage": "resolve"}},
-                    });
-                    let stdout = std::io::stdout();
-                    let mut out = stdout.lock();
-                    let _ = writeln!(out, "{reply}");
-                    let _ = out.flush();
-                    continue;
-                }
-            }
-        }
-        // Every other session/* call addresses the CURRENT downstream
-        // session through the alias — the host keeps talking to the
-        // original id even after a failover moved the lane.
-        let method_name = v.get("method").and_then(Value::as_str).map(str::to_string);
-        if let Some(method) = method_name.as_deref() {
-            if method.starts_with("session/") {
-                let host_sid = v["params"]["sessionId"].as_str().map(str::to_string);
-                if let Some(sid) = &host_sid {
-                    let current = aliases.lock().unwrap().get(sid).cloned();
-                    if let Some(current) = current {
-                        if &current != sid {
-                            v["params"]["sessionId"] = Value::String(current);
-                        }
-                    }
-                }
-                if method == "session/prompt" {
-                    if let Some(id) = v.get("id").cloned() {
-                        in_flight.lock().unwrap().insert(
-                            id_key(&id),
-                            InFlightPrompt {
-                                session_id: v["params"]["sessionId"]
-                                    .as_str()
-                                    .unwrap_or_default()
-                                    .to_string(),
-                                host_id: id,
-                                body: v.clone(),
-                            },
-                        );
-                    }
-                }
-                if matches!(
-                    method,
-                    "session/cancel" | "session/close" | "session/delete"
-                ) {
-                    let sid = v["params"]["sessionId"]
-                        .as_str()
-                        .unwrap_or_default()
-                        .to_string();
-                    sessions.lock().unwrap().remove(&sid);
-                    let mut map = aliases.lock().unwrap();
-                    map.retain(|host, down| host != &sid && down != &sid);
-                    // Retired relabel entries for this host session go
-                    // with it — the session is gone, so a late event has
-                    // nothing left to be relabeled to.
-                    if let Some(host_sid) = &host_sid {
-                        retired
-                            .lock()
-                            .unwrap()
-                            .retain(|(down, host)| host != host_sid && down != &sid);
-                    }
-                }
-            }
-        }
-        if !write_downstream(&child_in, &v) {
-            break;
-        }
+    let (tx, rx) = mpsc::sync_channel(EVENT_QUEUE_CAP);
+    spawn_host_reader(tx.clone());
+    let upstream = spawn_downstream_reader(child_out, tx);
+    let exit_err = run_relay_loop(store, &rx, &mut child_in);
+
+    // Drop the receiver before joining the downstream reader thread so a
+    // writer blocked on a full bounded channel unblocks cleanly on shutdown.
+    drop(rx);
+    drop(child_in.take());
+    if exit_err.is_some()
+        && child.try_wait().map_err(crate::io_error)?.is_none()
+        && child.kill().is_err()
+    {
+        log_stderr("va: adapter termination failed");
     }
-    let _ = child_in.lock().unwrap().take();
-    let _ = upstream.join();
-    let _ = child.wait();
-    Ok(())
+    child.wait().map_err(crate::io_error)?;
+    if upstream.join().is_err() {
+        return Err(Error::msg("downstream reader panicked"));
+    }
+    match exit_err {
+        Some(err) => Err(err),
+        None => Ok(()),
+    }
 }
 
+fn spawn_host_reader(host_tx: mpsc::SyncSender<RelayEvent>) {
+    std::thread::spawn(move || {
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            match line {
+                Ok(text) => {
+                    if host_tx.send(RelayEvent::HostLine(text)).is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _relay_closed = host_tx.send(RelayEvent::HostReadError(err)).is_err();
+                    return;
+                }
+            }
+        }
+        // Receiver already exited means the relay loop is shutting down.
+        let _relay_closed = host_tx.send(RelayEvent::HostClosed).is_err();
+    });
+}
+
+fn spawn_downstream_reader(
+    child_out: std::process::ChildStdout,
+    tx: mpsc::SyncSender<RelayEvent>,
+) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || {
+        for line in BufReader::new(child_out).lines() {
+            match line {
+                Ok(text) => {
+                    if tx.send(RelayEvent::DownstreamLine(text)).is_err() {
+                        return;
+                    }
+                }
+                Err(err) => {
+                    let _relay_closed = tx.send(RelayEvent::DownstreamReadError(err)).is_err();
+                    return;
+                }
+            }
+        }
+        // Receiver already exited means the relay loop is shutting down.
+        let _relay_closed = tx.send(RelayEvent::DownstreamClosed).is_err();
+    })
+}
+
+fn run_relay_loop(
+    store: &Store,
+    rx: &mpsc::Receiver<RelayEvent>,
+    child_in: &mut Option<ChildStdin>,
+) -> Option<Error> {
+    let mut state = RelayState::new();
+    let stdout_handle = io::stdout();
+    let mut stdout = stdout_handle.lock();
+    let mut exit_err: Option<Error> = None;
+
+    while let Ok(event) = rx.recv() {
+        let flow = match event {
+            RelayEvent::HostLine(line) => {
+                state.handle_host_line(store, &line, child_in, &mut stdout)
+            }
+            RelayEvent::HostReadError(err) => {
+                log_stderr(format!("va serve: host stdin read failed: {err}"));
+                drop(child_in.take());
+                exit_err = Some(Error(format!("host stdin read failed: {}", err.kind())));
+                ControlFlow::Continue
+            }
+            RelayEvent::HostClosed => {
+                drop(child_in.take());
+                ControlFlow::Continue
+            }
+            RelayEvent::DownstreamLine(line) => {
+                state.handle_downstream_line(&line, child_in, &mut stdout)
+            }
+            RelayEvent::DownstreamReadError(err) => {
+                log_stderr(format!("va serve: downstream stdout read failed: {err}"));
+                exit_err = Some(Error(format!(
+                    "downstream stdout read failed: {}",
+                    err.kind()
+                )));
+                ControlFlow::DownstreamLost(None)
+            }
+            RelayEvent::DownstreamClosed => ControlFlow::DownstreamLost(None),
+        };
+        match flow {
+            ControlFlow::Continue => {
+                if let Some(err) = state.take_downstream_err() {
+                    if exit_err.is_none() {
+                        exit_err = Some(Error(format!(
+                            "downstream transport write failed: {}",
+                            err.kind()
+                        )));
+                    }
+                    state.drain_lost_transport(&mut stdout);
+                    break;
+                }
+            }
+            ControlFlow::HostWriteFailed(err) => {
+                exit_err = Some(Error(format!("host stdout write failed: {}", err.kind())));
+                break;
+            }
+            ControlFlow::DownstreamLost(io_err) => {
+                if let Some(err) = io_err {
+                    if exit_err.is_none() {
+                        exit_err = Some(Error(format!(
+                            "downstream transport write failed: {}",
+                            err.kind()
+                        )));
+                    }
+                }
+                state.drain_lost_transport(&mut stdout);
+                break;
+            }
+        }
+    }
+    exit_err
+}
+
+impl RelayState {
+    fn close_superseded_session(&mut self, superseded: &str, child_in: &mut Option<ChildStdin>) {
+        let close_id = self.mint_id("va-close");
+        let close_msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": close_id,
+            "method": "session/close",
+            "params": { "sessionId": superseded },
+        });
+        match write_downstream(child_in, &close_msg) {
+            Ok(()) => {
+                self.internal_calls.insert(close_id);
+            }
+            Err(err) => {
+                log_stderr(format!(
+                    "va serve: failed closing superseded session {}: {err}",
+                    superseded
+                ));
+            }
+        }
+    }
+
+    fn handle_reopen_reply(
+        &mut self,
+        reopen: PendingReopen,
+        mut message: Value,
+        child_in: &mut Option<ChildStdin>,
+    ) -> Option<Value> {
+        if message.get("error").is_some() || message.get("result").is_none() {
+            return self.handle_reopen_failure(reopen, message, child_in);
+        }
+
+        let new_session_raw = message
+            .get("result")
+            .and_then(|r| r.get("sessionId"))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        let Some(new_session) = session_key(&new_session_raw) else {
+            return self.handle_reopen_failure(reopen, message, child_in);
+        };
+        let new_native = message
+            .get("result")
+            .and_then(|r| r.get("nativeSessionId"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .unwrap_or(&new_session_raw)
+            .to_owned();
+        let superseded = reopen.superseded;
+        let host_session = reopen.host_session.clone();
+
+        self.install_live_session(
+            new_session.clone(),
+            LiveSession {
+                custody: reopen.current.custody,
+                agent: reopen.current.agent.clone(),
+                native_session: new_native.clone(),
+                rest: reopen.rest,
+                host_session: host_session.clone(),
+                replay_uncertain: reopen.replay_uncertain,
+            },
+        );
+        if let Some(result) = message.get_mut("result").and_then(Value::as_object_mut) {
+            result.insert(
+                "sessionAddress".into(),
+                serde_json::json!({
+                    "agent": reopen.current.agent,
+                    "session": new_native,
+                }),
+            );
+        }
+
+        self.sessions.remove(&superseded);
+        self.retire(superseded.clone(), host_session);
+        self.close_superseded_session(&superseded, child_in);
+
+        let internal = self.mint_id("va-open");
+        let mut replay = reopen.prompt;
+        if let Some(params) = replay.get_mut("params").and_then(Value::as_object_mut) {
+            params.insert("sessionId".into(), Value::String(new_session_raw));
+        }
+        let mut stored = replay.clone();
+        if let Some(obj) = stored.as_object_mut() {
+            obj.insert("id".into(), reopen.prompt_id.clone());
+        }
+        if let Some(obj) = replay.as_object_mut() {
+            obj.insert("id".into(), internal.clone());
+        }
+        self.in_flight.insert(
+            internal.clone(),
+            InFlightPrompt {
+                session_id: new_session,
+                host_id: reopen.prompt_id.clone(),
+                body: stored,
+                cancelled: false,
+            },
+        );
+        if let Err(err) = write_downstream(child_in, &replay) {
+            self.in_flight.remove(&internal);
+            log_stderr(format!(
+                "va serve: failed replaying prompt after reopen: {err}"
+            ));
+            self.pending_downstream_err = Some(err);
+            return Some(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": reopen.prompt_id,
+                "error": {
+                    "code": -32603,
+                    "message": "agent_protocol_failed [session/open]: downstream transport lost",
+                    "data": { "stage": "session/open", "code": "transport_error" }
+                },
+            }));
+        }
+        None
+    }
+
+    fn handle_reopen_failure(
+        &mut self,
+        mut reopen: PendingReopen,
+        mut message: Value,
+        child_in: &mut Option<ChildStdin>,
+    ) -> Option<Value> {
+        let err_val = message.get("error").unwrap_or(&Value::Null);
+        reopen
+            .hops
+            .push(hop_record(&reopen.current.custody, err_val));
+        if !reopen.fresh && reopen.sent_resume && stale_session_refusal(err_val) {
+            let internal = self.mint_id("va-open");
+            let retry = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": internal,
+                "method": "session/open",
+                "params": params_without_resume(&reopen.current.params),
+            });
+            match write_downstream(child_in, &retry) {
+                Ok(()) => {
+                    reopen.fresh = true;
+                    reopen.sent_resume = false;
+                    self.reopens.insert(internal, reopen);
+                    return None;
+                }
+                Err(err) => {
+                    log_stderr(format!(
+                        "va serve: failed writing fresh reopen retry: {err}"
+                    ));
+                    self.pending_downstream_err = Some(err);
+                }
+            }
+        }
+        if let Some(next) = reopen.rest.pop_front() {
+            let internal = self.mint_id("va-open");
+            let retry_params =
+                failover_params(&next, &reopen.superseded_agent, &reopen.superseded_native);
+            let sent_resume = retry_params.get("resume").is_some();
+            let retry = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": internal,
+                "method": "session/open",
+                "params": retry_params,
+            });
+            match write_downstream(child_in, &retry) {
+                Ok(()) => {
+                    self.reopens.insert(
+                        internal,
+                        PendingReopen {
+                            current: next,
+                            attempts: reopen.attempts + 1,
+                            fresh: false,
+                            sent_resume,
+                            ..reopen
+                        },
+                    );
+                    return None;
+                }
+                Err(err) => {
+                    log_stderr(format!("va serve: failed writing next reopen hop: {err}"));
+                    self.pending_downstream_err = Some(err);
+                }
+            }
+        }
+        if let Some(obj) = message.as_object_mut() {
+            obj.remove("result");
+            if reopen.last_failure.is_object() {
+                obj.insert("error".into(), reopen.last_failure);
+            } else if obj.get("error").is_none_or(|e| !e.is_object()) {
+                obj.insert(
+                    "error".into(),
+                    serde_json::json!({
+                        "code": -32603,
+                        "message": "agent_protocol_failed [session/open]: missing sessionId",
+                        "data": { "stage": "session/open", "code": "missing_session_id" }
+                    }),
+                );
+            }
+            if let Some(error) = obj.get_mut("error").filter(|e| e.is_object()) {
+                annotate_chain_failure(error, reopen.attempts, &reopen.hops);
+            }
+            obj.insert("id".into(), reopen.prompt_id);
+        }
+        Some(message)
+    }
+
+    fn record_open_result(&mut self, open: &mut PendingOpen, message: &mut Value) {
+        let Some(result) = message.get_mut("result").and_then(Value::as_object_mut) else {
+            return;
+        };
+        if let Some(raw_session_id) = result.get("sessionId").and_then(Value::as_str) {
+            if let (Some(session_id), Some(host_session)) =
+                (session_key(raw_session_id), session_key(raw_session_id))
+            {
+                let native = result
+                    .get("nativeSessionId")
+                    .and_then(Value::as_str)
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or(raw_session_id)
+                    .to_owned();
+                self.install_live_session(
+                    session_id,
+                    LiveSession {
+                        custody: open.current.custody.clone(),
+                        agent: open.current.agent.clone(),
+                        native_session: native.clone(),
+                        rest: std::mem::take(&mut open.rest),
+                        host_session,
+                        replay_uncertain: open.replay_uncertain,
+                    },
+                );
+                result.insert(
+                    "sessionAddress".into(),
+                    serde_json::json!({
+                        "agent": open.current.agent,
+                        "session": native,
+                    }),
+                );
+            }
+        }
+        result.insert(
+            "custody".into(),
+            serde_json::to_value(&open.current.custody).unwrap_or(Value::Null),
+        );
+    }
+
+    fn handle_open_reply(
+        &mut self,
+        mut open: PendingOpen,
+        mut message: Value,
+        child_in: &mut Option<ChildStdin>,
+    ) -> Option<Value> {
+        let has_valid_session = message.get("error").is_none()
+            && message
+                .get("result")
+                .and_then(|r| r.get("sessionId"))
+                .and_then(Value::as_str)
+                .and_then(session_key)
+                .is_some();
+        if has_valid_session {
+            self.record_open_result(&mut open, &mut message);
+        } else {
+            if let Some(obj) = message.as_object_mut() {
+                obj.remove("result");
+                if obj.get("error").is_none_or(|e| !e.is_object()) {
+                    obj.insert(
+                        "error".into(),
+                        serde_json::json!({
+                            "code": -32603,
+                            "message": "agent_protocol_failed [session/open]: missing sessionId",
+                            "data": { "stage": "session/open", "code": "missing_session_id" }
+                        }),
+                    );
+                }
+            }
+            let err_val = message.get("error").unwrap_or(&Value::Null);
+            open.hops.push(hop_record(&open.current.custody, err_val));
+            if !open.fresh
+                && open.current.params.get("resume").is_some()
+                && stale_session_refusal(err_val)
+            {
+                let internal = self.mint_id("va-open");
+                let retry = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": internal,
+                    "method": "session/open",
+                    "params": params_without_resume(&open.current.params),
+                });
+                match write_downstream(child_in, &retry) {
+                    Ok(()) => {
+                        open.fresh = true;
+                        self.pending.insert(internal, open);
+                        return None;
+                    }
+                    Err(err) => {
+                        log_stderr(format!("va serve: failed writing fresh open retry: {err}"));
+                        self.pending_downstream_err = Some(err);
+                    }
+                }
+            }
+            if let Some(next) = open.rest.pop_front() {
+                let internal = self.mint_id("va-open");
+                let retry = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": internal,
+                    "method": "session/open",
+                    "params": next.params,
+                });
+                match write_downstream(child_in, &retry) {
+                    Ok(()) => {
+                        self.pending.insert(
+                            internal,
+                            PendingOpen {
+                                host_id: open.host_id,
+                                current: next,
+                                rest: open.rest,
+                                attempts: open.attempts + 1,
+                                hops: open.hops,
+                                fresh: false,
+                                replay_uncertain: open.replay_uncertain,
+                            },
+                        );
+                        return None;
+                    }
+                    Err(err) => {
+                        log_stderr(format!("va serve: failed writing next open hop: {err}"));
+                        self.pending_downstream_err = Some(err);
+                    }
+                }
+            }
+            if open.attempts > 1 {
+                if let Some(error) = message.get_mut("error").filter(|e| e.is_object()) {
+                    annotate_chain_failure(error, open.attempts, &open.hops);
+                }
+            }
+        }
+        if let Some(obj) = message.as_object_mut() {
+            obj.insert("id".into(), open.host_id);
+        }
+        Some(message)
+    }
+
+    fn stamp_prompt_reply(&self, session_id: &String, host_id: Value, message: &mut Value) {
+        if let Some(obj) = message.as_object_mut() {
+            obj.insert("id".into(), host_id);
+            if let Some(result) = obj.get_mut("result").and_then(Value::as_object_mut) {
+                if let Some(live) = self.sessions.get(session_id) {
+                    result.insert(
+                        "sessionAddress".into(),
+                        serde_json::json!({
+                            "agent": live.agent,
+                            "session": live.native_session,
+                        }),
+                    );
+                    result.insert(
+                        "custody".into(),
+                        serde_json::to_value(&live.custody).unwrap_or(Value::Null),
+                    );
+                }
+            }
+        }
+    }
+
+    fn normalize_contradictory_prompt_reply(message: &mut Value) -> bool {
+        if message.get("result").is_none() || message.get("error").is_none() {
+            return false;
+        }
+        if let Some(obj) = message.as_object_mut() {
+            obj.remove("result");
+            if obj.get("error").is_none_or(|e| !e.is_object()) {
+                obj.insert(
+                    "error".into(),
+                    serde_json::json!({
+                        "code": -32603,
+                        "message": "agent_protocol_failed [session/prompt]: contradictory response with both result and error",
+                        "data": { "stage": "session/prompt", "code": "contradictory_response", "uncertainEffect": true }
+                    }),
+                );
+            }
+        }
+        true
+    }
+
+    fn handle_prompt_reply(
+        &mut self,
+        prompt: InFlightPrompt,
+        mut message: Value,
+        child_in: &mut Option<ChildStdin>,
+    ) -> Option<Value> {
+        if Self::normalize_contradictory_prompt_reply(&mut message) {
+            self.stamp_prompt_reply(&prompt.session_id, prompt.host_id, &mut message);
+            return Some(message);
+        }
+        let error_data = message.get("error").and_then(|e| e.get("data"));
+        let is_retryable_flag = error_data
+            .and_then(|d| d.get("retryable"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let is_uncertain = error_data
+            .and_then(|d| d.get("uncertainEffect"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let replay_allowed = !is_uncertain
+            || self
+                .sessions
+                .get(&prompt.session_id)
+                .is_some_and(|live| live.replay_uncertain);
+        let retryable = !prompt.cancelled && is_retryable_flag && replay_allowed;
+
+        let next_lane = if retryable {
+            self.sessions.get_mut(&prompt.session_id).and_then(|live| {
+                live.rest.pop_front().map(|next| {
+                    let remaining = std::mem::take(&mut live.rest);
+                    (
+                        next,
+                        remaining,
+                        live.agent.clone(),
+                        live.native_session.clone(),
+                        live.host_session.clone(),
+                        live.replay_uncertain,
+                    )
+                })
+            })
+        } else {
+            None
+        };
+
+        if let Some((
+            next,
+            remaining,
+            superseded_agent,
+            superseded_native,
+            host_session,
+            replay_uncertain,
+        )) = next_lane
+        {
+            let internal = self.mint_id("va-open");
+            let open_params = failover_params(&next, &superseded_agent, &superseded_native);
+            let sent_resume = open_params.get("resume").is_some();
+            let open_msg = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": internal,
+                "method": "session/open",
+                "params": open_params,
+            });
+            match write_downstream(child_in, &open_msg) {
+                Ok(()) => {
+                    let last_failure = message.get("error").cloned().unwrap_or(Value::Null);
+                    self.reopens.insert(
+                        internal,
+                        PendingReopen {
+                            host_session,
+                            superseded: prompt.session_id,
+                            superseded_agent,
+                            superseded_native,
+                            current: next,
+                            rest: remaining,
+                            prompt: prompt.body,
+                            prompt_id: prompt.host_id,
+                            last_failure,
+                            attempts: 1,
+                            hops: Vec::new(),
+                            fresh: false,
+                            sent_resume,
+                            replay_uncertain,
+                        },
+                    );
+                    return None;
+                }
+                Err(err) => {
+                    log_stderr(format!("va serve: failed writing failover open: {err}"));
+                    self.pending_downstream_err = Some(err);
+                }
+            }
+            // Restore remaining candidates if downstream open write failed.
+            if let Some(live) = self.sessions.get_mut(&prompt.session_id) {
+                live.rest = remaining;
+                live.rest.push_front(next);
+            }
+        }
+
+        self.stamp_prompt_reply(&prompt.session_id, prompt.host_id, &mut message);
+        Some(message)
+    }
+
+    fn drain_lost_transport(&mut self, stdout: &mut impl Write) {
+        let lost = |id: &Value, stage: &str| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {
+                    "code": -32603,
+                    "message": format!("agent_protocol_failed [{stage}]: downstream transport lost"),
+                    "data": { "stage": stage, "code": "transport_error", "uncertainEffect": true }
+                },
+            })
+        };
+        for (_, open) in self.pending.drain() {
+            if let Err(err) = write_line(stdout, &lost(&open.host_id, "session/open")) {
+                log_stderr(format!("va serve: failed draining pending open: {err}"));
+            }
+        }
+        for (_, reopen) in self.reopens.drain() {
+            if let Err(err) = write_line(stdout, &lost(&reopen.prompt_id, "session/prompt")) {
+                log_stderr(format!("va serve: failed draining pending reopen: {err}"));
+            }
+        }
+        for (_, prompt) in self.in_flight.drain() {
+            if let Err(err) = write_line(stdout, &lost(&prompt.host_id, "session/prompt")) {
+                log_stderr(format!("va serve: failed draining in-flight prompt: {err}"));
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod relay_tests {
+    use super::*;
+
+    #[test]
+    fn call_keys_and_candidate_debug_preserve_boundaries() {
+        let mut state = RelayState::new();
+        let mut candidate = sample_candidate("sample");
+        candidate.params = serde_json::json!({"token":"synthetic-redaction-marker"});
+        assert!(!format!("{candidate:?}").contains("synthetic-redaction-marker"));
+        state.internal_calls.insert(Value::from(1));
+        assert!(!state.internal_calls.remove(&Value::from("1")));
+        assert!(state.internal_calls.remove(&Value::from(1)));
+    }
+    fn sample_candidate(agent: &str) -> Candidate {
+        Candidate {
+            agent: agent.into(),
+            params: serde_json::json!({}),
+            custody: Custody {
+                selector: "binding:b".into(),
+                profile: "p".into(),
+                spec_hash: "0123456789abcdef".into(),
+                registry_hash: "fedcba9876543210".into(),
+                va_version: env!("CARGO_PKG_VERSION"),
+            },
+        }
+    }
+
+    #[test]
+    fn drain_lost_transport_replies_to_open_reopen_and_prompt() {
+        let mut state = RelayState::new();
+        let sess = session_key("sess-1").unwrap();
+        let alias = session_key("alias-1").unwrap();
+        let open_id = state.mint_id("open");
+        state.pending.insert(
+            open_id,
+            PendingOpen {
+                host_id: serde_json::json!(10),
+                current: sample_candidate("a"),
+                rest: VecDeque::new(),
+                attempts: 1,
+                hops: Vec::new(),
+                fresh: true,
+                replay_uncertain: false,
+            },
+        );
+        let reopen_id = state.mint_id("reopen");
+        state.reopens.insert(
+            reopen_id,
+            PendingReopen {
+                host_session: alias.clone(),
+                superseded: sess.clone(),
+                superseded_agent: "a".into(),
+                superseded_native: "native-1".into(),
+                current: sample_candidate("b"),
+                rest: VecDeque::new(),
+                prompt: serde_json::json!({}),
+                prompt_id: serde_json::json!(11),
+                last_failure: serde_json::json!({}),
+                attempts: 1,
+                hops: Vec::new(),
+                fresh: true,
+                sent_resume: false,
+                replay_uncertain: false,
+            },
+        );
+        let prompt_id = state.mint_id("prompt");
+        state.in_flight.insert(
+            prompt_id,
+            InFlightPrompt {
+                session_id: sess,
+                host_id: serde_json::json!(12),
+                body: serde_json::json!({}),
+                cancelled: false,
+            },
+        );
+
+        let mut out = Vec::new();
+        state.drain_lost_transport(&mut out);
+        assert!(state.pending.is_empty());
+        assert!(state.reopens.is_empty());
+        assert!(state.in_flight.is_empty());
+
+        let text = String::from_utf8(out).unwrap();
+        let mut ids: Vec<i64> = text
+            .lines()
+            .map(|line| {
+                serde_json::from_str::<Value>(line).unwrap()["id"]
+                    .as_i64()
+                    .unwrap()
+            })
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec![10, 11, 12]);
+    }
+
+    #[test]
+    fn invalidate_reopens_restores_rest_tracks_late_reply_and_leaves_others() {
+        let mut state = RelayState::new();
+        let sess_cancel = session_key("sess-cancel").unwrap();
+        let sess_keep = session_key("sess-keep").unwrap();
+        let alias_cancel = session_key("alias-cancel").unwrap();
+        let alias_keep = session_key("alias-keep").unwrap();
+        let cancel_id = state.mint_id("reopen-cancel");
+        state.reopens.insert(
+            cancel_id.clone(),
+            PendingReopen {
+                host_session: alias_cancel.clone(),
+                superseded: sess_cancel.clone(),
+                superseded_agent: "a".into(),
+                superseded_native: "n1".into(),
+                current: sample_candidate("b"),
+                rest: VecDeque::from([sample_candidate("c")]),
+                prompt: serde_json::json!({}),
+                prompt_id: serde_json::json!(21),
+                last_failure: serde_json::json!({}),
+                attempts: 1,
+                hops: Vec::new(),
+                fresh: true,
+                sent_resume: false,
+                replay_uncertain: false,
+            },
+        );
+        let keep_id = state.mint_id("reopen-keep");
+        state.reopens.insert(
+            keep_id,
+            PendingReopen {
+                host_session: alias_keep,
+                superseded: sess_keep,
+                superseded_agent: "a".into(),
+                superseded_native: "n2".into(),
+                current: sample_candidate("b"),
+                rest: VecDeque::new(),
+                prompt: serde_json::json!({}),
+                prompt_id: serde_json::json!(22),
+                last_failure: serde_json::json!({}),
+                attempts: 1,
+                hops: Vec::new(),
+                fresh: true,
+                sent_resume: false,
+                replay_uncertain: false,
+            },
+        );
+        state.sessions.insert(
+            sess_cancel.clone(),
+            LiveSession {
+                custody: sample_candidate("a").custody,
+                agent: "a".into(),
+                native_session: "n1".into(),
+                rest: VecDeque::new(),
+                host_session: alias_cancel.clone(),
+                replay_uncertain: false,
+            },
+        );
+
+        let mut out = Vec::new();
+        let flow = state.invalidate_reopens_for(
+            Some(&sess_cancel),
+            Some(&alias_cancel),
+            "cancelled",
+            &mut out,
+        );
+        assert!(matches!(flow, ControlFlow::Continue));
+        let live = state.sessions.get(&sess_cancel).unwrap();
+        let remaining_agents: Vec<&str> = live.rest.iter().map(|c| c.agent.as_str()).collect();
+        assert_eq!(remaining_agents, vec!["b", "c"]);
+        assert!(state.cancelled_reopens.contains(&cancel_id));
+        assert_eq!(state.reopens.len(), 1);
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["id"], 21);
+        assert_eq!(reply["error"]["code"], -32001);
+    }
+
+    #[test]
+    fn failed_replay_removes_in_flight_prompt_preventing_duplicate_drain_reply() {
+        let mut state = RelayState::new();
+        let sess = session_key("sess-old").unwrap();
+        let alias = session_key("alias-1").unwrap();
+        let reopen = PendingReopen {
+            host_session: alias,
+            superseded: sess,
+            superseded_agent: "a".into(),
+            superseded_native: "n1".into(),
+            current: sample_candidate("b"),
+            rest: VecDeque::new(),
+            prompt: serde_json::json!({ "jsonrpc": "2.0", "id": 77, "method": "session/prompt", "params": {} }),
+            prompt_id: serde_json::json!(77),
+            last_failure: serde_json::json!({}),
+            attempts: 1,
+            hops: Vec::new(),
+            fresh: true,
+            sent_resume: false,
+            replay_uncertain: false,
+        };
+        let msg = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "va-open-1",
+            "result": { "sessionId": "sess-new", "nativeSessionId": "n2" }
+        });
+        let mut no_child = None;
+        let immediate = state.handle_reopen_reply(reopen, msg, &mut no_child);
+        assert!(immediate.is_some());
+        assert!(state.in_flight.is_empty());
+        assert!(state.take_downstream_err().is_some());
+
+        let mut drain_out = Vec::new();
+        state.drain_lost_transport(&mut drain_out);
+        assert!(
+            drain_out.is_empty(),
+            "must not emit duplicate reply on drain"
+        );
+    }
+
+    #[test]
+    fn open_reply_without_session_id_fails_without_result_field() {
+        let mut state = RelayState::new();
+        let open = PendingOpen {
+            host_id: serde_json::json!(99),
+            current: sample_candidate("a"),
+            rest: VecDeque::new(),
+            attempts: 1,
+            hops: Vec::new(),
+            fresh: true,
+            replay_uncertain: false,
+        };
+        let bad = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "va-open-99",
+            "result": { "sessionId": "" }
+        });
+        let mut no_child = None;
+        let reply = state.handle_open_reply(open, bad, &mut no_child).unwrap();
+        assert!(reply.get("result").is_none(), "must remove result: {reply}");
+        assert!(reply.get("error").is_some(), "must emit error: {reply}");
+        assert!(state.sessions.is_empty());
+    }
+
+    #[test]
+    fn reopen_failure_strips_result_when_emitting_error() {
+        let mut state = RelayState::new();
+        let reopen = PendingReopen {
+            host_session: session_key("alias-1").unwrap(),
+            superseded: session_key("sess-old").unwrap(),
+            superseded_agent: "a".into(),
+            superseded_native: "n1".into(),
+            current: sample_candidate("b"),
+            rest: VecDeque::new(),
+            prompt: serde_json::json!({}),
+            prompt_id: serde_json::json!(42),
+            last_failure: serde_json::json!({ "code": -32000, "message": "boom" }),
+            attempts: 1,
+            hops: Vec::new(),
+            fresh: true,
+            sent_resume: false,
+            replay_uncertain: false,
+        };
+        let bad = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "va-open-42",
+            "result": { "sessionId": "" }
+        });
+        let mut no_child = None;
+        let reply = state
+            .handle_reopen_reply(reopen, bad, &mut no_child)
+            .unwrap();
+        assert!(reply.get("result").is_none(), "must remove result: {reply}");
+        assert_eq!(reply["id"], 42);
+        assert!(reply.get("error").is_some());
+    }
+
+    #[test]
+    fn open_reply_with_both_result_and_error_fails_without_installing_session() {
+        let mut state = RelayState::new();
+        let open = PendingOpen {
+            host_id: serde_json::json!(101),
+            current: sample_candidate("a"),
+            rest: VecDeque::new(),
+            attempts: 1,
+            hops: Vec::new(),
+            fresh: true,
+            replay_uncertain: false,
+        };
+        let contradictory = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "va-open-101",
+            "result": { "sessionId": "s1" },
+            "error": { "code": -32000, "message": "contradictory open error" }
+        });
+        let mut no_child = None;
+        let reply = state
+            .handle_open_reply(open, contradictory, &mut no_child)
+            .unwrap();
+        assert!(reply.get("result").is_none(), "must strip result: {reply}");
+        assert_eq!(reply["error"]["code"], -32000);
+        assert_eq!(reply["id"], 101);
+        assert!(state.sessions.is_empty(), "must not install session");
+    }
+
+    #[test]
+    fn reopen_reply_with_both_result_and_error_fails_without_replacing_session_or_replaying() {
+        let mut state = RelayState::new();
+        let superseded = session_key("sess-old").unwrap();
+        let alias = session_key("alias-1").unwrap();
+        state.sessions.insert(
+            superseded.clone(),
+            LiveSession {
+                custody: sample_candidate("a").custody,
+                agent: "a".into(),
+                native_session: "n1".into(),
+                rest: VecDeque::new(),
+                host_session: alias.clone(),
+                replay_uncertain: false,
+            },
+        );
+        let reopen = PendingReopen {
+            host_session: alias,
+            superseded: superseded.clone(),
+            superseded_agent: "a".into(),
+            superseded_native: "n1".into(),
+            current: sample_candidate("b"),
+            rest: VecDeque::new(),
+            prompt: serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 102,
+                "method": "session/prompt",
+                "params": {}
+            }),
+            prompt_id: serde_json::json!(102),
+            last_failure: serde_json::json!({ "code": -32000, "message": "prior failure" }),
+            attempts: 1,
+            hops: Vec::new(),
+            fresh: true,
+            sent_resume: false,
+            replay_uncertain: false,
+        };
+        let contradictory = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "va-open-102",
+            "result": { "sessionId": "s1" },
+            "error": { "code": -32001, "message": "contradictory reopen error" }
+        });
+        let mut no_child = None;
+        let reply = state
+            .handle_reopen_reply(reopen, contradictory, &mut no_child)
+            .unwrap();
+        assert!(reply.get("result").is_none(), "must strip result: {reply}");
+        assert_eq!(reply["id"], 102);
+        assert!(reply.get("error").is_some());
+        assert!(state.sessions.contains_key(&superseded));
+        assert!(!state.sessions.contains_key(&session_key("s1").unwrap()));
+        assert!(state.in_flight.is_empty(), "must not start replay");
+    }
+
+    #[test]
+    fn prompt_reply_with_both_result_and_error_strips_result_and_never_replays() {
+        let mut state = RelayState::new();
+        let sess = session_key("sess-1").unwrap();
+        let alias = session_key("alias-1").unwrap();
+        state.sessions.insert(
+            sess.clone(),
+            LiveSession {
+                custody: sample_candidate("a").custody,
+                agent: "a".into(),
+                native_session: "n1".into(),
+                rest: VecDeque::from([sample_candidate("b")]),
+                host_session: alias,
+                replay_uncertain: true,
+            },
+        );
+        let prompt = InFlightPrompt {
+            session_id: sess.clone(),
+            host_id: serde_json::json!(201),
+            body: serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 201,
+                "method": "session/prompt",
+                "params": {}
+            }),
+            cancelled: false,
+        };
+        let contradictory = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "va-prompt-201",
+            "result": { "text": "partial side effect" },
+            "error": {
+                "code": -32000,
+                "message": "transient error after result",
+                "data": { "retryable": true, "uncertainEffect": true }
+            }
+        });
+        let mut no_child = None;
+        let reply = state
+            .handle_prompt_reply(prompt, contradictory, &mut no_child)
+            .unwrap();
+        assert!(reply.get("result").is_none(), "must strip result: {reply}");
+        assert_eq!(reply["id"], 201);
+        assert_eq!(reply["error"]["code"], -32000);
+        assert!(state.reopens.is_empty(), "must not start failover reopen");
+        assert_eq!(
+            state.sessions.get(&sess).unwrap().rest.len(),
+            1,
+            "must not consume fallback candidate"
+        );
+
+        // Non-object error alongside result is also normalized to a valid error envelope.
+        let prompt2 = InFlightPrompt {
+            session_id: sess,
+            host_id: serde_json::json!(202),
+            body: serde_json::json!({}),
+            cancelled: false,
+        };
+        let malformed = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": "va-prompt-202",
+            "result": { "text": "done" },
+            "error": null
+        });
+        let reply2 = state
+            .handle_prompt_reply(prompt2, malformed, &mut no_child)
+            .unwrap();
+        assert!(
+            reply2.get("result").is_none(),
+            "must strip result: {reply2}"
+        );
+        assert_eq!(reply2["id"], 202);
+        assert_eq!(reply2["error"]["data"]["code"], "contradictory_response");
+        assert!(state.reopens.is_empty());
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1749,7 +2545,10 @@ mod tests {
         doc.profiles.insert("expired".into(), expired);
         s.save(&doc, "set").unwrap();
         let original = std::fs::read(s.registry_path()).unwrap();
-        std::fs::create_dir(s.registry_path().with_extension("json.tmp")).unwrap();
+        // Unique staging no longer uses registry.json.tmp. Make the history
+        // index unwritable to exercise the same pre-publication failure.
+        std::fs::remove_file(s.index_path()).unwrap();
+        std::fs::create_dir(s.index_path()).unwrap();
 
         let params = serde_json::json!({"binding": "worker"});
         let chain = open_chain(&s, params.as_object().unwrap()).unwrap();

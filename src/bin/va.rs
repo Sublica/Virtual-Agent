@@ -172,16 +172,20 @@ fn dispatched_tree() -> bool {
 /// hop the ppid chain looking for the custody binaries — the same
 /// property the unix `ps` walk gives, no process spawning.
 #[cfg(windows)]
+#[allow(unsafe_code)]
 fn dispatched_tree_windows() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+    // SAFETY: A process snapshot takes no pointers. The handle is checked before use.
     let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snap == INVALID_HANDLE_VALUE {
         return false;
     }
     let mut table: std::collections::HashMap<u32, (u32, String)> = std::collections::HashMap::new();
+    // SAFETY: All fields are integers or arrays; dwSize is initialized before the call.
     let mut entry: PROCESSENTRY32 = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32>() as u32;
+    // SAFETY: The live snapshot and initialized PROCESSENTRY32 are borrowed for this call.
     if unsafe { Process32First(snap, &mut entry) } != 0 {
         loop {
             let name: String = entry
@@ -194,11 +198,13 @@ fn dispatched_tree_windows() -> bool {
                 entry.th32ProcessID,
                 (entry.th32ParentProcessID, name.to_ascii_lowercase()),
             );
+            // SAFETY: The snapshot remains open and entry still has its declared buffer size.
             if unsafe { Process32Next(snap, &mut entry) } == 0 {
                 break;
             }
         }
     }
+    // SAFETY: The non-invalid snapshot handle has exactly one owner and is closed once.
     unsafe {
         CloseHandle(snap);
     }
@@ -243,7 +249,9 @@ fn refuse_dispatched_write(root: &Path, args: &[String]) -> Error {
             .append(true)
             .open(&log)
         {
-            let _ = writeln!(f, "{record}");
+            if writeln!(f, "{record}").is_err() {
+                eprintln!("va: failed to log refusal");
+            }
         }
         if let Some(file) = flag(args, "--file") {
             let dst = proposal_dir.join(format!(
@@ -315,21 +323,22 @@ fn add_profile(root: &Path, args: &[String]) -> Result<()> {
         return Err(Error("profile name is empty".into()));
     }
     let store = Store::open(root)?;
-    let mut doc = store.load()?;
-    let unit = awp::instantiate_preset(&preset_id, &name).map_err(|e| Error(e.to_string()))?;
-    let agent_id = unit.agent.spec.id.clone();
-    let mut agent = unit.agent;
-    if let Some(prior) = doc.agents.get(&agent_id) {
-        agent.carry_host_declarations_from(prior);
-    }
-    doc.agents.insert(agent_id, agent);
-    let canonical = virtual_agent::naming::canonical_profile_id(&doc, &unit.profile);
-    virtual_agent::naming::admit_profile_id(&doc, &canonical, None)?;
-    let mut profile = unit.profile;
-    profile.name = Some(name.clone());
-    doc.profiles.insert(canonical.clone(), profile);
-    virtual_agent::verify::check_set(&doc, "profile", &canonical)?;
-    store.save(&doc, "profile add")?;
+    let canonical = store.mutate("profile add", |doc| {
+        let unit = awp::instantiate_preset(&preset_id, &name).map_err(|e| Error(e.to_string()))?;
+        let agent_id = unit.agent.spec.id.clone();
+        let mut agent = unit.agent;
+        if let Some(prior) = doc.agents.get(&agent_id) {
+            agent.carry_host_declarations_from(prior);
+        }
+        doc.agents.insert(agent_id, agent);
+        let canonical = virtual_agent::naming::canonical_profile_id(doc, &unit.profile);
+        virtual_agent::naming::admit_profile_id(doc, &canonical, None)?;
+        let mut profile = unit.profile;
+        profile.name = Some(name.clone());
+        doc.profiles.insert(canonical.clone(), profile);
+        virtual_agent::verify::check_set(doc, "profile", &canonical)?;
+        Ok(canonical)
+    })?;
     println!("profile {canonical} saved (preset {preset_id}, name {name})");
     Ok(())
 }
@@ -507,7 +516,7 @@ fn run() -> Result<()> {
             let text =
                 std::fs::read_to_string(&file).map_err(|e| Error(format!("read {file}: {e}")))?;
             let store = open_store()?;
-            let mut doc = store.load()?;
+            let saved = store.mutate("set", |doc|{
             let saved = match kind.as_str() {
                 "agent" => {
                     let mut entry: awp::AgentEntry =
@@ -529,7 +538,7 @@ fn run() -> Result<()> {
                         .cloned();
                     if canonical != id {
                         doc.agents.remove(&id);
-                        virtual_agent::naming::remap_agent_refs(&mut doc, &id, &canonical);
+                        virtual_agent::naming::remap_agent_refs(doc, &id, &canonical);
                     }
                     entry.spec.id = canonical.clone();
                     for alternate in &mut entry.alternates {
@@ -539,7 +548,7 @@ fn run() -> Result<()> {
                         entry.carry_host_declarations_from(prior);
                     }
                     doc.agents.insert(canonical.clone(), entry);
-                    virtual_agent::verify::check_set(&doc, "agent", &canonical)?;
+                    virtual_agent::verify::check_set(doc, "agent", &canonical)?;
                     canonical
                 }
                 "profile" => {
@@ -554,14 +563,14 @@ fn run() -> Result<()> {
                             patch.agent = Some(canonical_agent);
                         }
                     }
-                    let canonical = virtual_agent::naming::canonical_profile_id(&doc, &patch);
-                    virtual_agent::naming::admit_profile_id(&doc, &canonical, Some(&id))?;
+                    let canonical = virtual_agent::naming::canonical_profile_id(doc, &patch);
+                    virtual_agent::naming::admit_profile_id(doc, &canonical, Some(&id))?;
                     if canonical != id {
                         doc.profiles.remove(&id);
-                        virtual_agent::naming::remap_profile_refs(&mut doc, &id, &canonical);
+                        virtual_agent::naming::remap_profile_refs(doc, &id, &canonical);
                     }
                     doc.profiles.insert(canonical.clone(), patch);
-                    virtual_agent::verify::check_set(&doc, "profile", &canonical)?;
+                    virtual_agent::verify::check_set(doc, "profile", &canonical)?;
                     canonical
                 }
                 "binding" => {
@@ -569,12 +578,12 @@ fn run() -> Result<()> {
                         id.clone(),
                         serde_json::from_str(&text).map_err(|e| Error(e.to_string()))?,
                     );
-                    virtual_agent::verify::check_set(&doc, "binding", &id)?;
+                    virtual_agent::verify::check_set(doc, "binding", &id)?;
                     id.clone()
                 }
                 _ => usage(),
             };
-            store.save(&doc, "set")?;
+             Ok(saved)})?;
             if saved == id {
                 println!("{kind} {id} saved");
             } else {
@@ -584,19 +593,23 @@ fn run() -> Result<()> {
         Some("migrate") => match args.get(1).map(String::as_str) {
             Some("naming") => {
                 let store = open_store()?;
-                let mut doc = store.load()?;
-                let report = virtual_agent::naming::migrate(&mut doc)?;
-                let changed = report.agents + report.profiles + report.bindings;
-                if changed == 0 && report.merged.is_empty() {
-                    println!("registry naming is already canonical");
-                } else {
-                    for id in doc.profiles.keys().cloned().collect::<Vec<_>>() {
-                        virtual_agent::verify::check_set(&doc, "profile", &id)?;
+                let migration = store.mutate("migrate naming", |doc| {
+                    let report = virtual_agent::naming::migrate(doc)?;
+                    let changed = report.agents + report.profiles + report.bindings;
+                    if changed == 0 && report.merged.is_empty() {
+                        println!("registry naming is already canonical");
+                        Ok(None)
+                    } else {
+                        for id in doc.profiles.keys().cloned().collect::<Vec<_>>() {
+                            virtual_agent::verify::check_set(doc, "profile", &id)?;
+                        }
+                        for id in doc.bindings.keys().cloned().collect::<Vec<_>>() {
+                            virtual_agent::verify::check_set(doc, "binding", &id)?;
+                        }
+                        Ok(Some(report))
                     }
-                    for id in doc.bindings.keys().cloned().collect::<Vec<_>>() {
-                        virtual_agent::verify::check_set(&doc, "binding", &id)?;
-                    }
-                    store.save(&doc, "migrate naming")?;
+                })?;
+                if let Some(report) = migration {
                     println!(
                         "migrated agents={} profiles={} bindings={} merged={}",
                         report.agents,
@@ -623,7 +636,7 @@ fn run() -> Result<()> {
                 _ => usage(),
             };
             let store = open_store()?;
-            let mut doc = store.load()?;
+            store.mutate("rm", |doc|{
             let removed = match kind.as_str() {
                 "agent" => {
                     if let Some(profile) = doc
@@ -661,41 +674,33 @@ fn run() -> Result<()> {
             if !removed {
                 return Err(Error(format!("{kind} not found: {id}")));
             }
-            store.save(&doc, "rm")?;
+             Ok(())})?;
             println!("{kind} {id} removed");
         }
         Some("edit") => {
             let store = open_store()?;
-            let before = std::fs::read(store.registry_path()).ok();
-            let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vi".into());
+            let before = store.verified_bytes()?;
+            let mut private = tempfile::Builder::new()
+                .prefix(".edit-")
+                .suffix(".json")
+                .tempfile_in(store.root())
+                .map_err(|e| Error(format!("create private edit: {}", e.kind())))?;
+            std::io::Write::write_all(&mut private, &before)
+                .map_err(|e| Error(e.kind().to_string()))?;
+            let path = private.into_temp_path();
+            let editor = std::env::var_os("EDITOR").unwrap_or_else(|| "vi".into());
             let status = std::process::Command::new(editor)
-                .arg(store.registry_path())
+                .arg(&path)
                 .status()
-                .map_err(|e| Error(e.to_string()))?;
+                .map_err(|e| Error(e.kind().to_string()))?;
             if !status.success() {
                 return Err(Error("editor exited non-zero".into()));
             }
-            // The editor bypassed save(); if bytes changed, archive the
-            // state it replaced so the custody chain stays complete.
-            if std::fs::read(store.registry_path()).ok() != before {
-                if let Some(old) = before {
-                    store.record_snapshot(&old, "edit")?;
-                }
+            if !path.symlink_metadata().is_ok_and(|m| m.is_file()) {
+                return Err(Error("invalid edit file".into()));
             }
-            // Saving is only acknowledged if the document still validates;
-            // a valid edit is then sealed so it is the trusted state. The
-            // raw bytes are checked rather than load() — load would see the
-            // unsanctioned bytes as a seal violation and roll them back.
-            let text =
-                std::fs::read_to_string(store.registry_path()).map_err(|e| Error(e.to_string()))?;
-            let doc: RegistryDocument = serde_json::from_str(&text)
-                .map_err(|e| Error(format!("edited document corrupt: {e}")))?;
-            awp::Registry::from_document(doc).map_err(|e| {
-                Error(format!(
-                    "edited document invalid, kept on disk for repair: {e}"
-                ))
-            })?;
-            store.seal("edit")?;
+            let after = std::fs::read(&path).map_err(|e| Error(e.kind().to_string()))?;
+            store.publish_edit(&before, &after)?;
             println!("registry valid");
         }
         Some("export") => {
@@ -771,16 +776,10 @@ fn run() -> Result<()> {
             // (leading `~/` expands against `$HOME`). Any drift prints the
             // diff and the command exits non-zero.
             let store = open_store()?;
-            let doc = store.load()?;
-            let baseline_path = store.root().join("baseline.json");
-            let text = std::fs::read_to_string(&baseline_path).map_err(|e| {
-                Error(format!(
-                    "read {}: {e} — write the declared chains there first",
-                    baseline_path.display()
-                ))
-            })?;
-            let baseline: serde_json::Value =
-                serde_json::from_str(&text).map_err(|e| Error(format!("baseline corrupt: {e}")))?;
+            let (doc, baseline) = store.load_with_baseline()?;
+            let bytes = baseline.ok_or_else(|| Error("baseline.json missing".into()))?;
+            let baseline: serde_json::Value = serde_json::from_slice(&bytes)
+                .map_err(|e| Error(format!("baseline corrupt: {e}")))?;
             let mut drift = false;
             let mut diff = |id: &str, want: &serde_json::Value, got: Vec<String>| {
                 let want: Vec<String> = want
