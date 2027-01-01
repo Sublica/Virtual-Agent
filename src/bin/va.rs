@@ -104,7 +104,7 @@ fn launch_args(args: &mut Vec<String>) -> Result<(PathBuf, Runtime)> {
         }
         *slot = Some(PathBuf::from(args.remove(index)));
     }
-    if (adapter.is_some() || config.is_some()) && !args.first().is_some_and(|s| s == "serve") {
+    if (adapter.is_some() || config.is_some()) && args.first().is_none_or(|s| s != "serve") {
         return Err(Error("--adapter-bin and --config require serve".into()));
     }
     let mut runtime = if let Some(file) = config {
